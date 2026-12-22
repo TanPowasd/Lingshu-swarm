@@ -1,0 +1,26 @@
+{
+  "name": "dsh-smoke-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal zero-network, zero-API-key empirical smoke-test bundle for @deepseek-ai/dsh@0.3.0-rc.4",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.0 <0.4.0",
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

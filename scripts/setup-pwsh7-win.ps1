@@ -1,0 +1,372 @@
+<#
+.SYNOPSIS
+  Download and install portable PowerShell 7.4 LTS strictly into env\win\pwsh\ (PS 5.1 compatible).
+
+.DESCRIPTION
+  Downloads the official PowerShell 7.4 LTS portable zip from GitHub Releases into
+  a temporary directory under env\win\.downloads\, verifies its SHA-256 checksum
+  against hashes.sha256 (and pinned official hashes for default v7.4.22), extracts
+  atomically into env\win\pwsh\, and writes UTF-8 no-BOM profile and DSH sandbox
+  patch overlay files:
+    - env\win\pwsh\profile-utf8.ps1
+    - env\win\pwsh\pwsh-sandbox.patch.yml
+
+  NEVER modifies global PATH, Windows registry, C:\Users\<user>\.dsh, or .agents.
+
+.PARAMETER Version
+  PowerShell 7.4 LTS version to install (default: 7.4.22).
+
+.PARAMETER SkipIfPresent
+  If a working PowerShell 7.4.x runtime already exists in env\win\pwsh\pwsh.exe,
+  skip downloading (offline-safe) while ensuring helper config files exist.
+
+.PARAMETER Force
+  Re-download and replace env\win\pwsh\ even if the target version is already installed.
+
+.PARAMETER DryRun
+  Print planned download URL, checksum source, paths, and generated files without network or disk writes.
+#>
+
+[CmdletBinding()]
+param(
+    [string]$Version = '7.4.22',
+    [switch]$SkipIfPresent,
+    [switch]$Force,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Ensure TLS 1.2 for GitHub Releases on Windows PowerShell 5.1.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Ignore if runtime already restricts protocol selection to TLS 1.2/1.3.
+}
+
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Write-Utf8NoBomLf {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $Normalized = ($Content -replace "`r`n", "`n") -replace "`r", "`n"
+    if (-not $Normalized.EndsWith("`n")) {
+        $Normalized += "`n"
+    }
+    [System.IO.File]::WriteAllText($Path, $Normalized, $Utf8NoBom)
+}
+
+function Get-HostArch {
+    $Arch = $env:PROCESSOR_ARCHITEW6432
+    if ([string]::IsNullOrWhiteSpace($Arch)) {
+        $Arch = $env:PROCESSOR_ARCHITECTURE
+    }
+    switch ($Arch.ToUpperInvariant()) {
+        'AMD64' { return 'x64' }
+        'X86_64' { return 'x64' }
+        'ARM64' { return 'arm64' }
+        default { throw "Unsupported Windows architecture '$Arch' for portable PowerShell 7.4 LTS." }
+    }
+}
+
+function Get-InstalledPwshVersion {
+    param([Parameter(Mandatory = $true)][string]$ExePath)
+    if (-not (Test-Path -LiteralPath $ExePath)) {
+        return $null
+    }
+    try {
+        $Out = & $ExePath -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+        if ($LASTEXITCODE -ne 0 -or $null -eq $Out) {
+            return $null
+        }
+        $Text = (@($Out) -join '').Trim()
+        if ([string]::IsNullOrWhiteSpace($Text)) {
+            return $null
+        }
+        return $Text
+    } catch {
+        return $null
+    }
+}
+
+function Get-OfficialHashFromText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+    $Clean = ($Text -replace "`0", '').TrimStart([char]0xFEFF)
+    foreach ($RawLine in ($Clean -split "`r?`n")) {
+        $Line = $RawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($Line)) { continue }
+        # Format in hashes.sha256: "<64-hex>  <filename>" or "<64-hex> *<filename>"
+        if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            $Hash = $Matches[1].ToLowerInvariant()
+            $Name = $Matches[2].Trim()
+            if ($Name.Equals($FileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $Hash
+            }
+        }
+    }
+    return $null
+}
+
+function Write-PwshHelperFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$PwshDir,
+        [Parameter(Mandatory = $true)][string]$PwshExe,
+        [switch]$DryRunOnly
+    )
+    $ProfilePath = Join-Path $PwshDir 'profile-utf8.ps1'
+    $PatchPath = Join-Path $PwshDir 'pwsh-sandbox.patch.yml'
+    $EscapedExeYaml = $PwshExe.Replace("'", "''")
+
+    $ProfileContent = @'
+# Isolated UTF-8 no-BOM profile for Lingshu-swarm portable PowerShell 7.4 LTS.
+# Loaded explicitly via -File / dot-source by interactive shells or wrappers.
+# Note: @deepseek-ai/dsh-pwsh-local launches commands with -NoProfile and injects
+# its own UTF-8 no-BOM output preamble; dsh-win.ps1 exports PYTHONUTF8=1 and LANG=C.UTF-8.
+
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    $PSDefaultParameterValues['*:Encoding'] = 'utf8NoBOM'
+}
+
+$env:PYTHONUTF8 = '1'
+$env:LANG = 'C.UTF-8'
+
+Remove-Item Alias:curl -ErrorAction SilentlyContinue
+'@
+
+    $PatchContent = @"
+# Auto-generated by scripts/setup-pwsh7-win.ps1
+# Pins @deepseek-ai/dsh-pwsh-sandbox to the isolated portable PowerShell 7.4 LTS binary
+# so host PowerShell 5.1 fallback and global Program Files installs are bypassed.
+- id: pwsh-sandbox
+  config:
+    pwshPath: '$EscapedExeYaml'
+"@
+
+    if ($DryRunOnly) {
+        Write-Host "  [DryRun] Would write '$ProfilePath' (UTF-8 no-BOM, LF)"
+        Write-Host "  [DryRun] Would write '$PatchPath' (UTF-8 no-BOM, LF, pwshPath='$EscapedExeYaml')"
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $PwshDir)) {
+        New-Item -ItemType Directory -Path $PwshDir -Force | Out-Null
+    }
+    Write-Utf8NoBomLf -Path $ProfilePath -Content $ProfileContent
+    Write-Utf8NoBomLf -Path $PatchPath -Content $PatchContent
+    Write-Host "[setup-pwsh7] Wrote UTF-8 profile: $ProfilePath" -ForegroundColor DarkGray
+    Write-Host "[setup-pwsh7] Wrote DSH patch:     $PatchPath" -ForegroundColor DarkGray
+}
+
+function Assert-IsolatedTargetDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$EnvWinRoot
+    )
+    $FullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $FullEnvWin = [System.IO.Path]::GetFullPath($EnvWinRoot).TrimEnd('\')
+    if (-not $FullPath.StartsWith($FullEnvWin + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to modify directory outside isolated env\win root: '$FullPath'."
+    }
+}
+
+$CleanVersion = $Version.Trim().TrimStart('v', 'V')
+if ($CleanVersion -notmatch '^7\.4\.\d+$') {
+    throw "Expected a PowerShell 7.4.x LTS version (e.g. '7.4.22'), got '$Version'."
+}
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$EnvWinDir = Join-Path $RepoRoot 'env\win'
+$PwshDir = Join-Path $EnvWinDir 'pwsh'
+$PwshExe = Join-Path $PwshDir 'pwsh.exe'
+$DownloadsDir = Join-Path $EnvWinDir '.downloads'
+$Arch = Get-HostArch
+$Tag = "v$CleanVersion"
+$ZipName = "PowerShell-$CleanVersion-win-$Arch.zip"
+$ReleaseBase = "https://github.com/PowerShell/PowerShell/releases/download/$Tag"
+$ZipUrl = "$ReleaseBase/$ZipName"
+$HashesUrl = "$ReleaseBase/hashes.sha256"
+
+# Pinned official SHA-256 checksums for PowerShell v7.4.22 (verified against GitHub Releases hashes.sha256).
+$PinnedChecksums = @{
+    'PowerShell-7.4.22-win-x64.zip'   = '5f89f51860a1a3b07937945663afd7cbd44387361ff9985f5758939cb9bd6359'
+    'PowerShell-7.4.22-win-arm64.zip' = 'c01fdf605caa1598b30e881db25239446e78ec2376e9526b364a291deeb47c3f'
+}
+$PinnedHash = if ($PinnedChecksums.ContainsKey($ZipName)) { $PinnedChecksums[$ZipName] } else { $null }
+
+Assert-IsolatedTargetDir -Path $PwshDir -EnvWinRoot $EnvWinDir
+Assert-IsolatedTargetDir -Path $DownloadsDir -EnvWinRoot $EnvWinDir
+
+Write-Host "[setup-pwsh7] Target runtime: $PwshExe (version $CleanVersion, arch win-$Arch)" -ForegroundColor Cyan
+Write-Host '[setup-pwsh7] Isolation: global PATH, registry, ~/.dsh, and ~/.agents will NOT be touched.' -ForegroundColor Green
+
+$ExistingVersion = Get-InstalledPwshVersion -ExePath $PwshExe
+$ShouldSkip = $false
+if (-not $Force -and $null -ne $ExistingVersion) {
+    if ($ExistingVersion -eq $CleanVersion) {
+        Write-Host "[setup-pwsh7] PowerShell $ExistingVersion already installed at '$PwshExe'." -ForegroundColor Green
+        $ShouldSkip = $true
+    } elseif ($SkipIfPresent -and $ExistingVersion -match '^7\.4\.\d+') {
+        Write-Host "[setup-pwsh7] PowerShell $ExistingVersion already present (-SkipIfPresent); skipping download." -ForegroundColor Green
+        $ShouldSkip = $true
+    }
+}
+
+if ($ShouldSkip) {
+    Write-PwshHelperFiles -PwshDir $PwshDir -PwshExe $PwshExe -DryRunOnly:$DryRun
+    exit 0
+}
+
+if ($DryRun) {
+    Write-Host '[setup-pwsh7] --- DRY RUN (no network, no writes) ---' -ForegroundColor Magenta
+    Write-Host "  [DryRun] Download URL:  $ZipUrl"
+    Write-Host "  [DryRun] Checksums URL: $HashesUrl"
+    if ($PinnedHash) {
+        Write-Host "  [DryRun] Pinned SHA256: $PinnedHash"
+    }
+    Write-Host "  [DryRun] Temp dir:      $DownloadsDir"
+    Write-Host "  [DryRun] Extract to:    $PwshDir"
+    Write-PwshHelperFiles -PwshDir $PwshDir -PwshExe $PwshExe -DryRunOnly
+    exit 0
+}
+
+$TempZip = Join-Path $DownloadsDir $ZipName
+$TempHashes = Join-Path $DownloadsDir "hashes-$CleanVersion.sha256"
+$StageDir = Join-Path $DownloadsDir ("extract-" + [Guid]::NewGuid().ToString('N'))
+$BackupDir = $null
+$CreatedDownloadsDir = $false
+
+try {
+    if (-not (Test-Path -LiteralPath $DownloadsDir)) {
+        New-Item -ItemType Directory -Path $DownloadsDir -Force | Out-Null
+        $CreatedDownloadsDir = $true
+    }
+
+    # 1. Fetch official hashes.sha256 from GitHub Releases
+    Write-Host "[setup-pwsh7] Downloading official hashes.sha256 from $HashesUrl ..." -ForegroundColor Yellow
+    $PreviousProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -Uri $HashesUrl -OutFile $TempHashes -UseBasicParsing
+    } finally {
+        $ProgressPreference = $PreviousProgress
+    }
+
+    $HashBytes = [System.IO.File]::ReadAllBytes($TempHashes)
+    # PowerShell release hashes.sha256 may be UTF-16LE/BE or UTF-8 (with or without BOM).
+    if ($HashBytes.Length -ge 2 -and $HashBytes[0] -eq 0xFF -and $HashBytes[1] -eq 0xFE) {
+        $HashText = [System.Text.Encoding]::Unicode.GetString($HashBytes)
+    } elseif ($HashBytes.Length -ge 2 -and $HashBytes[0] -eq 0xFE -and $HashBytes[1] -eq 0xFF) {
+        $HashText = [System.Text.Encoding]::BigEndianUnicode.GetString($HashBytes)
+    } else {
+        $HashText = [System.Text.Encoding]::UTF8.GetString($HashBytes)
+    }
+
+    $ExpectedHash = Get-OfficialHashFromText -Text $HashText -FileName $ZipName
+    if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
+        throw "Could not find SHA-256 entry for '$ZipName' in official '$HashesUrl'."
+    }
+    if ($PinnedHash -and -not $ExpectedHash.Equals($PinnedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Official hashes.sha256 for '$ZipName' ($ExpectedHash) does not match pinned hash ($PinnedHash)."
+    }
+    Write-Host "[setup-pwsh7] Verified expected SHA-256: $ExpectedHash" -ForegroundColor DarkGray
+
+    # 2. Download portable zip archive
+    Write-Host "[setup-pwsh7] Downloading $ZipUrl ..." -ForegroundColor Yellow
+    $PreviousProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -Uri $ZipUrl -OutFile $TempZip -UseBasicParsing
+    } finally {
+        $ProgressPreference = $PreviousProgress
+    }
+
+    # 3. Verify SHA-256 integrity
+    $ActualHash = (Get-FileHash -LiteralPath $TempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not $ActualHash.Equals($ExpectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "SHA-256 mismatch for '$ZipName'. Expected '$ExpectedHash', got '$ActualHash'."
+    }
+    Write-Host "[setup-pwsh7] SHA-256 MATCH: $ActualHash" -ForegroundColor Green
+
+    # 4. Extract into staging directory (ZipFile is much faster than Expand-Archive on PS 5.1)
+    Write-Host "[setup-pwsh7] Extracting to staging directory ..." -ForegroundColor Yellow
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($TempZip, $StageDir)
+
+    $StagedExe = Join-Path $StageDir 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $StagedExe)) {
+        throw "Extracted archive did not contain 'pwsh.exe' at '$StagedExe'."
+    }
+
+    # Unblock extracted files to prevent Zone.Identifier prompts
+    Get-ChildItem -LiteralPath $StageDir -Recurse -File | ForEach-Object {
+        Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+    }
+
+    # 5. Atomic swap into env\win\pwsh\
+    if (Test-Path -LiteralPath $PwshDir) {
+        $BackupDir = Join-Path $DownloadsDir ("backup-" + [Guid]::NewGuid().ToString('N'))
+        Move-Item -LiteralPath $PwshDir -Destination $BackupDir
+    }
+    try {
+        Move-Item -LiteralPath $StageDir -Destination $PwshDir
+    } catch {
+        if ($BackupDir -and (Test-Path -LiteralPath $BackupDir) -and -not (Test-Path -LiteralPath $PwshDir)) {
+            Move-Item -LiteralPath $BackupDir -Destination $PwshDir
+        }
+        throw
+    }
+
+    if ($BackupDir -and (Test-Path -LiteralPath $BackupDir)) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        $BackupDir = $null
+    }
+
+    # 6. Write helper files (UTF-8 no-BOM profile + DSH sandbox patch overlay)
+    Write-PwshHelperFiles -PwshDir $PwshDir -PwshExe $PwshExe
+
+    # 7. Smoke verify installed binary
+    $VerifiedVersion = Get-InstalledPwshVersion -ExePath $PwshExe
+    if ([string]::IsNullOrWhiteSpace($VerifiedVersion) -or $VerifiedVersion -notmatch '^7\.4\.\d+') {
+        throw "Installed pwsh.exe failed version verification (got '$VerifiedVersion')."
+    }
+    Write-Host "[setup-pwsh7] Installed portable PowerShell $VerifiedVersion at '$PwshExe'." -ForegroundColor Green
+    Write-Host "[setup-pwsh7] Verified SHA-256: $ActualHash" -ForegroundColor Green
+}
+finally {
+    if (Test-Path -LiteralPath $TempZip) {
+        Remove-Item -LiteralPath $TempZip -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $TempHashes) {
+        Remove-Item -LiteralPath $TempHashes -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $StageDir) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($BackupDir -and (Test-Path -LiteralPath $BackupDir)) {
+        if (-not (Test-Path -LiteralPath $PwshDir)) {
+            Move-Item -LiteralPath $BackupDir -Destination $PwshDir -ErrorAction SilentlyContinue
+        } else {
+            Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($CreatedDownloadsDir -and (Test-Path -LiteralPath $DownloadsDir)) {
+        $Remaining = @(Get-ChildItem -LiteralPath $DownloadsDir -Force -ErrorAction SilentlyContinue)
+        if ($Remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $DownloadsDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+exit 0

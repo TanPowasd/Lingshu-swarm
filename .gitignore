@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Isolated Windows runtime binaries & mutable sandbox state
+env/win/node/
+env/win/node_modules/
+env/win/npm-cache/
+env/win/pnpm/
+env/win/pwsh/
+env/win/sandbox-home/
+env/win/.downloads/
+
+# Isolated WSL2 runtime binaries & mutable sandbox state
+env/wsl/node/
+env/wsl/node_modules/
+env/wsl/sandbox-home/
+env/wsl/runtime/
+env/wsl/tools/
+
+# Local swarm worktrees, logs & temporary artifacts
+.dsh-swarm/
+*.tgz
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+System.Collections.Hashtable.out

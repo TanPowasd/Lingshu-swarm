@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-swarm
+      name: dsh-swarm
+      config: {}

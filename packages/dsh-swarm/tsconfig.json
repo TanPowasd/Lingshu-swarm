@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/*": ["../../env/win/node_modules/@deepseek-ai/*"],
+      "@deepseek-ai/dsh-agent/types": ["../../env/win/node_modules/@deepseek-ai/dsh-agent/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-session/types": ["../../env/win/node_modules/@deepseek-ai/dsh-session/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-session-projection/types": ["../../env/win/node_modules/@deepseek-ai/dsh-session-projection/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-llm/types": ["../../env/win/node_modules/@deepseek-ai/dsh-llm/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-session-title/types": ["../../env/win/node_modules/@deepseek-ai/dsh-session-title/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-goal/types": ["../../env/win/node_modules/@deepseek-ai/dsh-goal/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-user-questions/types": ["../../env/win/node_modules/@deepseek-ai/dsh-user-questions/lib/types/types.d.ts"],
+      "@deepseek-ai/dsh-session-auto-resume/typert": ["../../env/win/node_modules/@deepseek-ai/dsh-session-auto-resume/lib/typert.host.d.ts"],
+      "@deepseek-ai/*/typert": ["../../env/win/node_modules/@deepseek-ai/*/lib/typert.host.d.ts"],
+      "@deepseek-ai/dsh-client-store": ["../../env/win/node_modules/@deepseek-ai/dsh-client-store/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-client-connection/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-connection/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-api-session-controller/client": ["../../env/win/node_modules/@deepseek-ai/dsh-api-session-controller/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-sidebar-right/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-workspace/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-workspace/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-session/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-session/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-slots/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-primitives/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-ui-renderer/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-ui-renderer/lib/types/client/index.d.ts"],
+      "@deepseek-ai/dsh-client-locale/client": ["../../env/win/node_modules/@deepseek-ai/dsh-client-locale/lib/types/client/index.d.ts"],
+      "zod": ["../../env/win/node_modules/zod/index.d.cts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts", "test/**/*.tsx"]
+}
