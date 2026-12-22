@@ -379,6 +379,45 @@ var swarmStateViewSchema = z.object({
 import { z as z2 } from "zod";
 var circuitBreakerStateSchema = z2.enum(["closed", "open", "half_open"]);
 var defaultAgentEnvSchema = z2.enum(["auto", "wsl", "host"]);
+var DEFAULT_AUTO_DISPATCH_THRESHOLD = 60;
+var DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS = 6e4;
+var DEFAULT_AUTO_ESCALATION_TEST_FAILURES = 2;
+var autoDispatchModeSchema = z2.enum(["off", "suggest", "auto"]);
+var autoDispatchVerdictSchema = z2.enum(["single", "suggest_swarm", "auto_swarm"]);
+var autoDispatchDecisionSchema = z2.object({
+  score: z2.number().min(0).max(100),
+  threshold: z2.number().min(0).max(100),
+  verdict: autoDispatchVerdictSchema,
+  shouldUseSwarm: z2.boolean(),
+  reasons: z2.array(z2.string()),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z2.number().int().min(1).max(16),
+  savingsHint: z2.string(),
+  forced: z2.boolean().optional(),
+  downgradedFromHandoff: z2.boolean().optional(),
+  evaluatedAt: z2.number().nonnegative(),
+  elapsedMs: z2.number().nonnegative()
+});
+var autoEscalationTriggerSchema = z2.enum(["context_bloat", "test_oscillation"]);
+var autoEscalationSignalSchema = z2.object({
+  sessionId: z2.string().min(1),
+  trigger: autoEscalationTriggerSchema,
+  reason: z2.string().min(1),
+  contextTokens: z2.number().int().nonnegative().optional(),
+  consecutiveTestFailures: z2.number().int().nonnegative().optional(),
+  failingCommand: z2.string().optional(),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z2.number().int().min(1).max(16),
+  suggestedCommand: z2.string().min(1),
+  triggeredAt: z2.number().nonnegative()
+});
+var autoDispatchConfigSummarySchema = z2.object({
+  mode: autoDispatchModeSchema,
+  threshold: z2.number().int().min(0).max(100),
+  escalationEnabled: z2.boolean(),
+  escalationContextTokens: z2.number().int().nonnegative(),
+  escalationTestFailures: z2.number().int().positive()
+});
 var systemLoadPressureSchema = z2.enum(["normal", "elevated", "high", "critical"]);
 var triageInboxStageSchema = z2.union([z2.literal(1), z2.literal(2), z2.literal(3)]);
 var triageInboxKindSchema = z2.enum([
@@ -667,7 +706,12 @@ var DEFAULT_SWARM_CONFIG = Object.freeze({
   defaultAgentEnv: "auto",
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
-  minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB
+  minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB,
+  autoDispatchMode: "suggest",
+  autoDispatchThreshold: DEFAULT_AUTO_DISPATCH_THRESHOLD,
+  autoEscalationEnabled: true,
+  autoEscalationContextTokens: DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+  autoEscalationTestFailures: DEFAULT_AUTO_ESCALATION_TEST_FAILURES
 });
 
 // src/protocol/rpc.ts
@@ -698,7 +742,9 @@ var SWARM_RPC_METHODS = [
   "importCcSwitch",
   "relayToWorker",
   "answerQuestion",
-  "probeAgents"
+  "probeAgents",
+  "evaluateAutoDispatch",
+  "setAutoDispatchMode"
 ];
 
 // src/protocol/tools.ts
@@ -1002,6 +1048,9 @@ export {
   COMPETING_WORKER_DENY_TOOLS,
   COORDINATOR_ACTIVE_DENY_TOOLS,
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_AUTO_DISPATCH_THRESHOLD,
+  DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+  DEFAULT_AUTO_ESCALATION_TEST_FAILURES,
   DEFAULT_BUDGET_WARN_RATIO,
   DEFAULT_CHANNEL,
   DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
@@ -1033,6 +1082,12 @@ export {
   applyTaskFailureAttempt,
   approvalDecisionSchema,
   authorRoleSchema,
+  autoDispatchConfigSummarySchema,
+  autoDispatchDecisionSchema,
+  autoDispatchModeSchema,
+  autoDispatchVerdictSchema,
+  autoEscalationSignalSchema,
+  autoEscalationTriggerSchema,
   awaitingHumanKindSchema,
   awaitingHumanSchema,
   boardRecordSchema,

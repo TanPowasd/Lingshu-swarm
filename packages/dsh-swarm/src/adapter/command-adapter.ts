@@ -8,11 +8,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { SwarmRouter } from '../modules/router/index.js'
 import { createSwarmDispatchMessage, type SwarmStore } from '../modules/store-board/index.js'
 import {
   extractScreenshots,
+  type AutoDispatchDecision,
+  type AutoDispatchMode,
   type BoardMessage,
   type HandoffMode,
   type LandResult,
@@ -24,11 +27,60 @@ import {
 import { compileArchitectureLessonsSection } from './tool-handlers.js'
 
 export interface ParsedHandoffInput {
-  readonly subcommand: 'start' | 'status' | 'pause' | 'resume' | 'cancel' | 'land' | 'unland' | 'export'
+  readonly subcommand: 'start' | 'auto' | 'status' | 'pause' | 'resume' | 'cancel' | 'land' | 'unland' | 'export'
   readonly mode: HandoffMode
   readonly argument: string
   readonly preset?: string
   readonly agent?: string
+  readonly force?: boolean
+}
+
+function parseStartFlags(rawText: string): {
+  readonly mode: HandoffMode
+  readonly objective: string
+  readonly preset?: string
+  readonly agent?: string
+  readonly force: boolean
+} {
+  let mode: HandoffMode = 'swarm'
+  let preset: string | undefined
+  let agent: string | undefined
+  let force = false
+  const tokens = rawText.trim() ? rawText.trim().split(/\s+/) : []
+  const rest: string[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    const lower = tok.toLowerCase()
+    if (lower === '--fast' || lower === '--mode=fast') mode = 'fast'
+    else if (lower === '--boost' || lower === '--mode=boost') mode = 'boost'
+    else if (lower === '--team' || lower === '--teamwork' || lower === '--mode=team' || lower === '--mode=teamwork') mode = 'teamwork'
+    else if (lower === '--mode=swarm') mode = 'swarm'
+    else if (lower === '--force') force = true
+    else if (lower === '--preset' && i + 1 < tokens.length) {
+      const val = tokens[i + 1].trim()
+      if (val) preset = val
+      i += 1
+    } else if (lower.startsWith('--preset=')) {
+      const val = tok.slice('--preset='.length).trim()
+      if (val) preset = val
+    } else if (lower === '--agent' && i + 1 < tokens.length) {
+      const val = tokens[i + 1].trim()
+      if (val) agent = val
+      i += 1
+    } else if (lower.startsWith('--agent=')) {
+      const val = tok.slice('--agent='.length).trim()
+      if (val) agent = val
+    } else {
+      rest.push(tok)
+    }
+  }
+  return {
+    mode,
+    objective: rest.join(' ').trim(),
+    ...(preset !== undefined ? { preset } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    force,
+  }
 }
 
 export function parseHandoffInput(raw: string): ParsedHandoffInput {
@@ -58,52 +110,37 @@ export function parseHandoffInput(raw: string): ParsedHandoffInput {
     return { subcommand: 'unland', mode: 'swarm', argument: (m?.[1] ?? '').trim() }
   }
 
-  let mode: HandoffMode = 'swarm'
-  let preset: string | undefined
-  let agent: string | undefined
-  const tokens = trimmed.split(/\s+/)
-  const rest: string[] = []
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]
-    const lower = tok.toLowerCase()
-    if (lower === '--fast' || lower === '--mode=fast') mode = 'fast'
-    else if (lower === '--boost' || lower === '--mode=boost') mode = 'boost'
-    else if (lower === '--team' || lower === '--teamwork' || lower === '--mode=team' || lower === '--mode=teamwork') mode = 'teamwork'
-    else if (lower === '--mode=swarm') mode = 'swarm'
-    else if (lower === '--preset' && i + 1 < tokens.length) {
-      const val = tokens[i + 1].trim()
-      if (val) preset = val
-      i += 1
-    } else if (lower.startsWith('--preset=')) {
-      const val = tok.slice('--preset='.length).trim()
-      if (val) preset = val
-    } else if (lower === '--agent' && i + 1 < tokens.length) {
-      const val = tokens[i + 1].trim()
-      if (val) agent = val
-      i += 1
-    } else if (lower.startsWith('--agent=')) {
-      const val = tok.slice('--agent='.length).trim()
-      if (val) agent = val
-    } else {
-      rest.push(tok)
+  const autoMatch = /^auto(?:\s+(.*))?$/is.exec(trimmed)
+  if (autoMatch !== null) {
+    const parsedFlags = parseStartFlags(autoMatch[1] ?? '')
+    return {
+      subcommand: 'auto',
+      mode: parsedFlags.mode,
+      argument: parsedFlags.objective,
+      ...(parsedFlags.preset !== undefined ? { preset: parsedFlags.preset } : {}),
+      ...(parsedFlags.agent !== undefined ? { agent: parsedFlags.agent } : {}),
+      ...(parsedFlags.force ? { force: true } : {}),
     }
   }
-  const objective = rest.join(' ').trim()
-  if (!objective) {
+
+  const parsedFlags = parseStartFlags(trimmed)
+  if (!parsedFlags.objective) {
     return {
       subcommand: 'status',
-      mode,
+      mode: parsedFlags.mode,
       argument: '',
-      ...(preset !== undefined ? { preset } : {}),
-      ...(agent !== undefined ? { agent } : {}),
+      ...(parsedFlags.preset !== undefined ? { preset: parsedFlags.preset } : {}),
+      ...(parsedFlags.agent !== undefined ? { agent: parsedFlags.agent } : {}),
+      ...(parsedFlags.force ? { force: true } : {}),
     }
   }
   return {
     subcommand: 'start',
-    mode,
-    argument: objective,
-    ...(preset !== undefined ? { preset } : {}),
-    ...(agent !== undefined ? { agent } : {}),
+    mode: parsedFlags.mode,
+    argument: parsedFlags.objective,
+    ...(parsedFlags.preset !== undefined ? { preset: parsedFlags.preset } : {}),
+    ...(parsedFlags.agent !== undefined ? { agent: parsedFlags.agent } : {}),
+    ...(parsedFlags.force ? { force: true } : {}),
   }
 }
 
@@ -251,6 +288,14 @@ export interface CommandAdapterDeps {
   readonly router: SwarmRouter
   readonly startNewHandoff: (rootAgent: Agent, objective: string, mode: HandoffMode, options?: { readonly preset?: string; readonly agent?: string }) => { handoffId: string; kickoffPrompt: string }
   readonly prepareWslProbe?: (rootAgent: Agent) => Promise<void>
+  readonly evaluateAutoDispatch?: (params: {
+    readonly prompt: string
+    readonly cwd?: string
+    readonly modeOverride?: AutoDispatchMode
+    readonly force?: boolean
+    readonly fromHandoff?: boolean
+  }) => { readonly mode: AutoDispatchMode; readonly decision: AutoDispatchDecision }
+  readonly suppressNextChatCheck?: (sessionId: string) => void
   readonly pauseHandoff: (rootAgent: Agent, reason?: string) => Promise<SwarmStateView | null>
   readonly resumeHandoff: (rootAgent: Agent, note?: string) => Promise<SwarmStateView | null>
   readonly cancelHandoff: (rootAgent: Agent, reason?: string) => Promise<SwarmStateView | null>
@@ -322,7 +367,41 @@ export function registerSwarmCommands(ctx: Context, deps: CommandAdapterDeps): (
           return { kind: 'success', text: renderMarkdownExport(current, posts) }
         }
 
+        case 'auto':
         case 'start': {
+          if (parsed.subcommand === 'auto' && !parsed.argument) {
+            return { kind: 'error', text: '用法：`/swarm auto <任务目标>`（零 Token 启发式评估：复杂任务开蜂群，简单任务直走单代理）。' }
+          }
+          const isExplicitAuto = parsed.subcommand === 'auto'
+          const shouldEval = deps.evaluateAutoDispatch !== undefined && (
+            isExplicitAuto
+            || (parsed.force !== true && parsed.mode !== 'boost' && parsed.mode !== 'teamwork')
+          )
+          if (shouldEval && deps.evaluateAutoDispatch !== undefined) {
+            const evalRes = deps.evaluateAutoDispatch({
+              prompt: parsed.argument,
+              cwd: agent.session.header.cwd ?? process.cwd(),
+              ...(isExplicitAuto ? { modeOverride: 'auto' as const } : {}),
+              force: parsed.force === true,
+              fromHandoff: !isExplicitAuto,
+            })
+            const shouldDowngrade = isExplicitAuto
+              ? !evalRes.decision.shouldUseSwarm
+              : (evalRes.mode === 'auto' && evalRes.decision.downgradedFromHandoff === true && !evalRes.decision.shouldUseSwarm)
+            if (shouldDowngrade) {
+              deps.suppressNextChatCheck?.(agent.id)
+              queueMicrotask(() => {
+                agent.followup(createUserMessage({
+                  content: [{ type: 'text', text: parsed.argument }],
+                  source: { kind: 'user' },
+                }))
+              })
+              return {
+                kind: 'success',
+                text: `自动调度识别为轻量任务（评分 ${evalRes.decision.score}/100 · ${evalRes.decision.savingsHint}），直走单代理以省钱提速（加 \`--force\` 可强制启动蜂群）。`,
+              }
+            }
+          }
           if (parsed.preset) {
             await deps.router.applyRoutingPreset(parsed.preset, undefined, false)
           }
@@ -356,7 +435,7 @@ export function registerSwarmCommands(ctx: Context, deps: CommandAdapterDeps): (
     }
   }
 
-  const hint = '<任务目标> | status | pause | resume [说明] | cancel | land/合入 <成员> | unland/撤销合入 <landId> | export'
+  const hint = '<任务目标> | auto <任务> | status | pause | resume [说明] | cancel | land/合入 <成员> | unland/撤销合入 <landId> | export'
   const disposeHandoff = ctx.commands.register({
     name: 'handoff',
     description: '启动自主多智能体协作（Git 工作树 + 唤醒 + 公共板 + LLMnotBook 兼容）',

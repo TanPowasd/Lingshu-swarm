@@ -17,6 +17,9 @@ import type {
 } from './types.js'
 import type {
   AgentRuntimeInfo,
+  AutoDispatchConfigSummary,
+  AutoDispatchDecision,
+  AutoDispatchMode,
   CcSwitchImportResult,
   DefaultAgentEnv,
   LiveTelemetryFrame,
@@ -125,6 +128,7 @@ export interface EnvironmentStatusReply {
   readonly externalAgentsEnabled: boolean
   readonly defaultAgentEnv?: DefaultAgentEnv
   readonly effectiveDefaultEnv?: AgentEnv
+  readonly autoDispatch?: AutoDispatchConfigSummary
 }
 
 export interface ApplyRoutingPresetReply {
@@ -177,6 +181,19 @@ export interface ProbeAgentsReply {
   readonly wsl: WslEnvironmentStatus
   readonly pwsh: PwshEnvironmentStatus
   readonly probedAt: number
+}
+
+export interface EvaluateAutoDispatchReply {
+  readonly ok: boolean
+  readonly mode: AutoDispatchMode
+  readonly decision: AutoDispatchDecision
+}
+
+export interface SetAutoDispatchModeReply {
+  readonly ok: boolean
+  readonly autoDispatch: AutoDispatchConfigSummary
+  readonly persisted: boolean
+  readonly warning?: string
 }
 
 export interface LandWorkerPayload {
@@ -244,6 +261,24 @@ export interface SwarmRpcPayloads {
     selectedOptionIds?: readonly string[]
   }
   probeAgents: { sessionId?: string; includeWsl?: boolean; forceRefresh?: boolean }
+  evaluateAutoDispatch: {
+    sessionId?: string
+    prompt: string
+    mode?: AutoDispatchMode
+    threshold?: number
+    force?: boolean
+    fromHandoff?: boolean
+    cwd?: string
+  }
+  setAutoDispatchMode: {
+    sessionId?: string
+    mode: AutoDispatchMode
+    threshold?: number
+    escalationEnabled?: boolean
+    escalationContextTokens?: number
+    escalationTestFailures?: number
+    persist?: boolean
+  }
 }
 
 export interface SwarmRpcReplies {
@@ -274,6 +309,8 @@ export interface SwarmRpcReplies {
   relayToWorker: RelayToWorkerReply
   answerQuestion: AnswerQuestionReply
   probeAgents: ProbeAgentsReply
+  evaluateAutoDispatch: EvaluateAutoDispatchReply
+  setAutoDispatchMode: SetAutoDispatchModeReply
 }
 
 export type SwarmRpcMethod = keyof SwarmRpcPayloads
@@ -306,4 +343,6 @@ export const SWARM_RPC_METHODS: readonly SwarmRpcMethod[] = [
   'relayToWorker',
   'answerQuestion',
   'probeAgents',
+  'evaluateAutoDispatch',
+  'setAutoDispatchMode',
 ] as const

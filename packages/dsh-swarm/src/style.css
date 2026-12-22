@@ -1610,6 +1610,11 @@
 /* --------------------------------------------------------------------------
  * Empty State & Antigravity `onboardView` Pixel-Bee Launchpad
  * -------------------------------------------------------------------------- */
+.sw-idle-triage {
+  flex: none;
+  padding: 12px 14px 0;
+}
+
 .sw-empty {
   flex: 1;
   display: flex;
@@ -2056,6 +2061,60 @@
   font-size: var(--sw-text-xs);
   font-weight: var(--sw-weight-medium);
   color: var(--sw-fg);
+}
+
+.sw-drawer-card-autodispatch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sw-seg-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--sw-radius-pill);
+  corner-shape: round;
+  border: var(--sw-hairline) solid var(--sw-line);
+  background: var(--sw-fill);
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.sw-seg-pill {
+  border: var(--sw-hairline) solid transparent !important;
+  background: transparent !important;
+  color: var(--sw-fg-2) !important;
+  border-radius: var(--sw-radius-pill) !important;
+  corner-shape: round;
+  padding: 3px 10px !important;
+  font-size: var(--sw-text-xs);
+  font-weight: var(--sw-weight-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.sw-seg-pill-active {
+  background: var(--sw-bg-card) !important;
+  color: var(--sw-fg) !important;
+  border-color: var(--sw-card-border) !important;
+}
+
+.sw-drawer-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--sw-text-xs);
+  color: var(--sw-fg);
+  cursor: pointer;
+}
+
+.sw-drawer-toggle-label {
+  font-weight: var(--sw-weight-medium);
+  white-space: nowrap;
 }
 
 .sw-cc-preview {

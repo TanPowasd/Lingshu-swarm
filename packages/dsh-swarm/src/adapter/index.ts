@@ -12,20 +12,21 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createServiceToken, type SwarmKernelContext, type SwarmModule } from '../kernel/index.js'
+import { AUTO_DISPATCH_TOKEN } from '../modules/auto-dispatch/index.js'
 import { HUMAN_LOOP_TOKEN } from '../modules/human-loop/index.js'
 import { ORCHESTRATOR_TOKEN, type WorkerHooks } from '../modules/orchestrator/index.js'
 import { PROC_SHELL_TOKEN, PROC_SYSLOAD_TOKEN, PROC_WSL_TOKEN } from '../modules/proc/index.js'
 import { PROMPT_TOKEN } from '../modules/prompt/index.js'
 import { ROUTER_TOKEN } from '../modules/router/index.js'
 import { SHADOW_VERIFY_TOKEN } from '../modules/shadow-verify/index.js'
-import { BOARD_TOKEN, STORE_TOKEN } from '../modules/store-board/index.js'
+import { BOARD_TOKEN, STORE_TOKEN, createSwarmDispatchMessage } from '../modules/store-board/index.js'
 import { TELEMETRY_TOKEN } from '../modules/telemetry-sse/index.js'
 import { WORKSPACE_TOKEN } from '../modules/workspace/index.js'
 import type { LiveTelemetryFrame } from '../protocol/index.js'
 import { registerRuntimeActions } from './actions-runtime.js'
 import { registerSessionActions, type SwarmActionDeps } from './actions-session.js'
 import { registerWorktreeActions } from './actions-worktree.js'
-import { registerSwarmCommands } from './command-adapter.js'
+import { registerSwarmCommands, parseHandoffInput } from './command-adapter.js'
 import { EnvironmentProbeCache } from './env-probes.js'
 import { registerSwarmHttpRoutes } from './http-adapter.js'
 import { installLifecycleHooks } from './lifecycle-hooks.js'
@@ -57,9 +58,10 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
       'runners',
       'telemetry-sse',
       'human-loop',
+      'auto-dispatch',
       'orchestrator',
     ],
-    description: 'Unified 27-RPC ActionRegistry actions, slash commands, HTTP/SSE/artifact adapter, and lifecycle hooks',
+    description: 'Unified 29-RPC ActionRegistry actions, slash commands, HTTP/SSE/artifact adapter, and lifecycle hooks',
     setup(kctx: SwarmKernelContext): void {
       const ctx = kctx.ctx
       const getConfig = () => kctx.getConfig()
@@ -74,6 +76,7 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
       const shellSvc = kctx.require(PROC_SHELL_TOKEN)
       const wslSvc = kctx.require(PROC_WSL_TOKEN)
       const humanLoop = kctx.require(HUMAN_LOOP_TOKEN)
+      const autoDispatch = kctx.require(AUTO_DISPATCH_TOKEN)
       const sessions = kctx.require(ORCHESTRATOR_TOKEN)
 
       board.attachTelemetry(telemetry)
@@ -135,6 +138,41 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
         kctx, ctx, getConfig, store, board, worktrees, shadowVerify,
         promptSvc, router, telemetry, humanLoop, sessions, envProbes,
       })
+      autoDispatch.bindStarter(async (rootAgent, objective, decision) => {
+        const existing = store.getState(rootAgent.session)
+        if (existing !== null && (existing.status === 'active' || existing.status === 'paused')) return
+        const cmdMatch = /^\/(?:handoff|swarm)\s+(.+)$/is.exec(objective.trim())
+        const parsedCmd = cmdMatch !== null ? parseHandoffInput(cmdMatch[1]) : null
+        const cleanObjective = parsedCmd?.argument || objective
+        const effectiveMode = parsedCmd !== null && parsedCmd.mode !== 'swarm'
+          ? parsedCmd.mode
+          : decision.recommendedMode
+        await lifecycle.prepareWslProbe(rootAgent)
+        const { handoffId, kickoffPrompt } = lifecycle.startNewHandoff(
+          rootAgent,
+          cleanObjective,
+          effectiveMode,
+          parsedCmd !== null
+            ? {
+                ...(parsedCmd.preset !== undefined ? { preset: parsedCmd.preset } : {}),
+                ...(parsedCmd.agent !== undefined ? { agent: parsedCmd.agent } : {}),
+              }
+            : undefined,
+        )
+        const dispatchMsg = createSwarmDispatchMessage({
+          handoffId,
+          reason: 'brief',
+          text: kickoffPrompt,
+        })
+        queueMicrotask(() => {
+          try {
+            if (rootAgent.status === 'running') rootAgent.steer(dispatchMsg)
+            else rootAgent.followup(dispatchMsg)
+          } catch {
+            rootAgent.followup(dispatchMsg)
+          }
+        })
+      })
       options.bindWorkerHooks?.(lifecycle.workerHooks)
       kctx.provide(API_ADAPTERS_TOKEN, lifecycle.workerHooks)
 
@@ -150,6 +188,7 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
         telemetry,
         loadMonitor,
         humanLoop,
+        autoDispatch,
         envProbes,
         lifecycle,
         resolveSession,
@@ -165,6 +204,11 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
         router,
         startNewHandoff: lifecycle.startNewHandoff,
         prepareWslProbe: lifecycle.prepareWslProbe,
+        evaluateAutoDispatch: req => ({
+          mode: req.modeOverride ?? autoDispatch.getEffectiveConfig().mode,
+          decision: autoDispatch.evaluate({ ...req, source: 'handoff' }),
+        }),
+        suppressNextChatCheck: sid => autoDispatch.suppressNextChatCheck(sid),
         pauseHandoff: lifecycle.pauseHandoff,
         resumeHandoff: lifecycle.resumeHandoff,
         cancelHandoff: lifecycle.cancelHandoff,
@@ -179,6 +223,7 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
       })
 
       kctx.onDispose(async () => {
+        autoDispatch.bindStarter(null)
         disposeHttp()
         disposeRpc()
         disposeCommands()

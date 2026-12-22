@@ -24,7 +24,7 @@ If you use **Claude Code, Cursor, Codex, Antigravity, or DSH**, paste this one-l
    - **Path A1 — GitHub Release `.tgz` (no clone):** Fetch the latest `.tgz` from [GitHub Releases (`latest`)](https://github.com/TanPowasd/Lingshu-swarm/releases/latest), compare `sha256sum` / `Get-FileHash` against `gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets` `.digest` (do not hardcode the tarball hash inside the package), then run `dsh plugin --profile web add <path-to-tgz>`.
    - **Path A2 — Cloned repo (`lib/` is prebuilt):** Run from repo root using `-SkipBuild` / `--skip-build` (and `-DryRun` / `--dry-run` first). Windows: `.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild` (pass `-Yes` only after explicit user approval). WSL2/Linux on native ext4 (never `/mnt/c` or `/mnt/f`): `bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build` (pass `--yes` only after explicit approval in non-interactive shells). Direct CLI `dsh plugin --profile web add ./packages/dsh-swarm` also auto-mounts `cordis.patch.yml` (`id: dsh-swarm`).
    - **Path B — Isolated sandbox:** Windows (`env\win\node\node.exe` + `npm ci` in `env\win\` required if absent on a fresh clone): `.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent` -> `.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7` -> `.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen`. WSL2 ext4 (`~/Lingshu-swarm`): `bash env/wsl/setup-wsl.sh` (or `.\scripts\dsh-wsl.ps1 -Setup`) -> `bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build` -> `bash scripts/dev-web-wsl.sh --skip-build --no-open`.
-4. **Mandatory post-install self-check:** Verify `--dump-config` contains `id: dsh-swarm` (and `pwsh-sandbox` when `-RequirePwsh7` is used), confirm `lib/{index.js,protocol.js,client.js}` exist when installed from source, optionally run `npx vitest run test/unit.test.ts` (`49/49` after native `npm install --legacy-peer-deps`), and confirm `0` lingering background `dsh`/`node`/`pwsh` processes.
+4. **Mandatory post-install self-check:** Verify `--dump-config` contains `id: dsh-swarm` (and `pwsh-sandbox` when `-RequirePwsh7` is used), confirm `lib/{index.js,protocol.js,client.js}` exist when installed from source, optionally run `npx vitest run test/unit.test.ts` (`52/52` after native `npm install --legacy-peer-deps`), and confirm `0` lingering background `dsh`/`node`/`pwsh` processes.
 5. **AI guardrails:** Never touch `~/.dsh` or `~/.agents` without consent; avoid `&&`/`||` and PS 5.1 quote/encoding bugs on Windows; never install Linux `node_modules` or run Git worktrees on WSL `/mnt/c` or `/mnt/f`; never mix Windows & Linux `node_modules`. See the full command snippets in [`README.md`](../../README.md).
 
 ---
@@ -39,11 +39,11 @@ If you use **Claude Code, Cursor, Codex, Antigravity, or DSH**, paste this one-l
 
 ### Modular Microkernel Architecture (Phase E)
 
-`packages/dsh-swarm/src/` runs on a zero-circular-dependency microkernel (`src/index.ts` `126L`, `14` thin backward-compatible root facades `7L–16L`, `112` backend `.ts` files `<= 646L`, `11` unchanged UI files; full DAG in [`docs/dsh-swarm-architecture.md`](../../docs/dsh-swarm-architecture.md) §0):
+`packages/dsh-swarm/src/` runs on a zero-circular-dependency microkernel (`src/index.ts` `129L`, `14` thin backward-compatible root facades `7L–16L`, `115` backend `.ts` files `<= 646L`, `11` UI files; full DAG in [`docs/dsh-swarm-architecture.md`](../../docs/dsh-swarm-architecture.md) §0):
 
-- **`src/kernel/`:** `SwarmKernel` (topological boot, `ServiceToken<T>` DI, reverse `dispose()`), `DshHookGateway` (sole Cordis hook gateway for all `15` `DSH_MANAGED_EVENTS` with `guard -> policy -> bridge -> telemetry` order and `disposeScope()`), `ActionRegistry` (unified auth + Zod validation + `SwarmActionError` backing all `27` RPCs, tools & commands), and `SwarmEventBus` (`18` typed events + `4` waterfalls).
-- **`src/protocol/*` & `src/modules/*` (`11` DAG modules across `L0`–`L4`):** `proc` (sole OS primitive exit: `pwsh 7`, `wsl.exe`, `taskkill`, env scrubbing), `prompt`, `store-board`, `router`, `workspace`, `runners` (incl. zero-secret stdio-tunneled `wsl-llm-bridge.ts`), `telemetry-sse`, `shadow-verify` (incl. atomic multi-tree `verifyAndLandBatch` in `batch.ts`), `human-loop`, `orchestrator`, and `src/adapter/` (`api-adapters`, incl. decoupled `waitForInitialWslProbe`).
-- **Extending `dsh-swarm`:** Register a new `SwarmModule` (`id`, `dependsOn`, `setup(kctx)`) on `SwarmKernel`, expose services via `createServiceToken<T>(...)`, attach lifecycle listeners via `kctx.hooks.on(..., { phase, scope })`, and expose APIs via `kctx.actions.define(...)`. All `4` architectural red lines are permanently enforced in `test/unit.test.ts` (`9/9` suites, `142/142` tests on v5). Live `muyusvip / deepseek-v4.1-flash` A/B results & honest trade-offs are documented in [`docs/env-verification-report.md`](../../docs/env-verification-report.md) §6.5.
+- **`src/kernel/`:** `SwarmKernel` (topological boot, `ServiceToken<T>` DI, reverse `dispose()`), `DshHookGateway` (sole Cordis hook gateway for all `15` `DSH_MANAGED_EVENTS` with `guard -> policy -> bridge -> telemetry` order and `disposeScope()`), `ActionRegistry` (unified auth + Zod validation + `SwarmActionError` backing all **`29`** RPCs, tools & commands), and `SwarmEventBus` (`20` typed events + `4` waterfalls).
+- **`src/protocol/*` & `src/modules/*` (`12` DAG modules across `L0`–`L4`):** `proc` (sole OS primitive exit: `pwsh 7`, `wsl.exe`, `taskkill`, env scrubbing), `prompt`, `store-board`, `router`, `workspace`, `runners` (incl. zero-secret stdio-tunneled `wsl-llm-bridge.ts`), `telemetry-sse`, `shadow-verify` (incl. atomic multi-tree `verifyAndLandBatch` in `batch.ts`), `human-loop`, **`auto-dispatch`** (`scorer.ts`, `escalation.ts`, `index.ts` — `< 5ms` zero-token scoring, default `suggest` Choice Card, `auto` small-task downgrade, solo-session escalation), `orchestrator`, and `src/adapter/` (`api-adapters`, incl. decoupled `waitForInitialWslProbe`).
+- **Extending `dsh-swarm`:** Register a new `SwarmModule` (`id`, `dependsOn`, `setup(kctx)`) on `SwarmKernel`, expose services via `createServiceToken<T>(...)`, attach lifecycle listeners via `kctx.hooks.on(..., { phase, scope })`, and expose APIs via `kctx.actions.define(...)`. All `4` architectural red lines are permanently enforced in `test/unit.test.ts` (**`9/9` suites, `148/148` tests** on both Windows `147.39s` and WSL2 ext4 `29.58s`). Live `muyusvip / deepseek-v4.1-flash` A/B & `auto-dispatch` results are documented in [`docs/env-verification-report.md`](../../docs/env-verification-report.md) §6.5–§6.6.
 
 ---
 
@@ -102,6 +102,8 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 | `/handoff --fast <objective>` | **Fast mode (`fast`)**: alias `--mode=fast`; skips `grill-me` clarification and executes directly |
 | `/handoff --boost <objective>` | **Boost mode (`boost`)**: alias `--mode=boost`; enables `tier: "boost"` experts (`critic` / `verifier` / escalated retries) and strict adversarial critique loops |
 | `/handoff --team <objective>` | **Teamwork mode (`teamwork`)**: aliases `--teamwork` / `--mode=team` / `--mode=teamwork`; creates a structured milestone plan via `swarm{action:"plan"}` before dispatching parallel workers |
+| `/handoff --force <objective>` | Forces Swarm execution even if `autoDispatchMode: 'auto'` would downgrade a small task to single-agent |
+| `/swarm auto <objective>` | Explicitly evaluates the objective via the `< 5ms` zero-token `auto-dispatch` scorer (in `'auto'` mode, small tasks run cleanly as single-agent) |
 | `/handoff status` (or `状态` / empty) | Prints a live status summary (mode, progress, member counts, last 5 board posts) |
 | `/handoff pause` (or `暂停`) | Pauses active tasks and workers |
 | `/handoff resume [note]` (or `继续 [note]`) | Resumes a paused run and optionally wakes the coordinator with an extra instruction |
@@ -196,6 +198,11 @@ All fields use Schemastery `.volatile()` on the host runtime so configuration up
 | `pwsh7Path` | `string` (optional) | *unset* | Explicit portable `pwsh.exe` path override (e.g. `env/win/pwsh/pwsh.exe`) |
 | `requirePwsh7` | `boolean` | `false` | Fail fast if PowerShell 7.4+ is unavailable when running sandboxed Windows commands |
 | `minFreeMemMb` | `integer` (`>= 128`) | `512` | Minimum free system memory threshold enforced by `SystemLoadMonitor` (MB) |
+| `autoDispatchMode` | `'off' \| 'suggest' \| 'auto'` | `'suggest'` | Zero-token pre-turn triage mode (`'suggest'` shows 1-click Choice Card; `'auto'` starts Swarm / downgrades small tasks) |
+| `autoDispatchThreshold` | `integer` (`0..100`) | `60` | Minimum deterministic score required to suggest or auto-start Swarm |
+| `autoEscalationEnabled` | `boolean` | `true` | Emit deduplicated dynamic escalation Choice Cards (`autoesc-*`, 15 min cooldown) on solo root sessions |
+| `autoEscalationContextTokens` | `integer` (`>= 0`) | `60000` | Solo context token threshold that triggers escalation suggestion |
+| `autoEscalationTestFailures` | `integer` (`>= 1`) | `2` | Consecutive failures of the same test/build command triggering escalation suggestion |
 
 ---
 
@@ -225,7 +232,7 @@ Consequently, **`dsh-swarm` explicitly forbids `swarm{action:"model"}` on `coord
 
 ## 6. Scoped 4-Tool Contract (LLM Slim Surface vs. Human Escape Hatches)
 
-To minimize context overhead (`Compact-3k` peak tokens `-33.8%` vs. serial single agent; `Std-12k` `-60.4%`), the LLM-facing tool surface is deliberately trimmed while keeping **all 27 human Web UI RPCs and `/handoff` slash commands intact** (locked by a permanent schema-budget test in `test/unit.test.ts`):
+To minimize context overhead (`Compact-3k` peak tokens `-33.8%` vs. serial single agent; `Std-12k` `-60.4%`), the LLM-facing tool surface is deliberately trimmed while keeping **all 29 human Web UI RPCs and `/handoff` slash commands intact** (locked by a permanent schema-budget test in `test/unit.test.ts`):
 
 - **Coordinator `swarm` (`<= 2,200 chars` JSON Schema):** 8 actions (`title | plan | add | land | model | kill | status | models`), 15 parameters (`force?: boolean` to override unlanded `kill` guard). Disarms `create_goal`/`update_goal`/`get_goal` while active; retains `ask_user_question` and root-only `notebook_recall`.
 - **Worker / Verifier / Critic `swarm` (`<= 1,400 chars` JSON Schema):** 6 actions (also removes `title`/`plan`), 13 parameters (also omits `title`/`planItems`).
@@ -255,9 +262,9 @@ After installing into the `web` profile (e.g. via `.\scripts\dev-web-win.ps1` or
    - **DAG & Hive (`依赖图与蜂巢`):** Renders `HiveDagView` with warm flat-top hexes, golden queen center, green perimeter progress rings, interior bottom-edge runtime chips (`Claude` / `Codex·WSL`), message flight arcs, `⏮ / ◀ / ▶` + **`3px` hairline replay scrubber**, plus **SVG Task DAG** and **Split View** toggles.
    - **Compute & Environment Slide-Over Drawer (`● 算力与环境`):** `min(100%, 460px)` drawer with `3` tabs (**`模型路由`**, **`异构 Agent`**, **`执行底座`**), `4` routing preset cards, live probe, and opt-in read-only **CC Switch SQLite import**.
 3. **Workspace-Jailed Artifact Route:** `GET /api/dsh-swarm/artifact?sessionId=<id>&path=<path>` enforces owner-only auth (`auth: 'required'`), dual-root (`resolvedRootCwd | nativeWtRoot`) lexical + `realpathSync.native` jail checks, `.png/.jpg/.jpeg/.webp/.svg` allowlist (`20 MiB` cap), `X-Content-Type-Options: nosniff`, and strict SVG `CSP` sandboxing.
-4. **Live Telemetry SSE Route & 27 `/dsh-swarm` RPC Endpoints:**
-   - **SSE Stream:** `GET /api/dsh-swarm/events?sessionId=<id>` (`auth: 'required'`, owner-only, `MAX_SSE_CONNECTIONS = 32`, `peer.signal` revocation, instant `"v":1` snapshot + 500ms coalesced frames, 0 JSONL writes; frontend opens `EventSource` only while `status` is `'active'` or `'paused'`).
-   - **Direct RPCs (`POST /dsh-swarm/<method>`):** `getState`, `getTelemetry`, `pause`, `resume`, `cancel`, `postHumanMessage`, `landWorker`, `landMember`, `previewLand`, `getFileDiff`, `rollbackLand`, `boostWorker`, `killWorker`, `killMember`, `steerWorker`, `rejectAndRetryWorker`, `resolveApproval`, `getBoardPage`, `exportReport`, `getEnvironment`, `applyRoutingPreset`, `probeRoutes`, `switchMemberModel`, `importCcSwitch`, `relayToWorker`, `answerQuestion`, `probeAgents`.
+4. **Live Telemetry SSE Route & 29 `/dsh-swarm` RPC Endpoints:**
+   - **SSE Stream:** `GET /api/dsh-swarm/events?sessionId=<id>` (`auth: 'required'`, owner-only, `MAX_SSE_CONNECTIONS = 32`, `peer.signal` revocation, instant `"v":1` snapshot + 500ms coalesced frames, 0 JSONL writes; frontend opens `EventSource` only while `status` is `'active'` or `'paused'` — or for non-swarm `pendingQuestion` Choice Cards via the shared telemetry store).
+   - **Direct RPCs (`POST /dsh-swarm/<method>`):** `getState`, `getTelemetry`, `pause`, `resume`, `cancel`, `postHumanMessage`, `landWorker`, `landMember`, `previewLand`, `getFileDiff`, `rollbackLand`, `boostWorker`, `killWorker`, `killMember`, `steerWorker`, `rejectAndRetryWorker`, `resolveApproval`, `getBoardPage`, `exportReport`, `getEnvironment`, `applyRoutingPreset`, `probeRoutes`, `switchMemberModel`, `importCcSwitch`, `relayToWorker`, `answerQuestion`, `probeAgents`, `evaluateAutoDispatch`, `setAutoDispatchMode`.
 
 ---
 

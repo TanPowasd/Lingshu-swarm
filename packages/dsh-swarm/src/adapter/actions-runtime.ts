@@ -7,17 +7,21 @@
  * @module dsh-swarm/adapter/actions-runtime
  */
 
+import type {} from '@deepseek-ai/dsh-config-editor'
 import { SwarmActionError, type ActionRegistry, type Disposer } from '../kernel/index.js'
 import { validateSqliteDbPath } from '../modules/router/index.js'
 import {
   DEFAULT_SWARM_CONFIG,
   routingPresetSchema,
   type ApprovalDecision,
+  type AutoDispatchMode,
   type EnvironmentStatusReply,
+  type EvaluateAutoDispatchReply,
   type ModelTier,
   type ProbeAgentsReply,
   type ProbeRoutesReply,
   type RoutingPreset,
+  type SetAutoDispatchModeReply,
   type SwarmRpcPayloads,
 } from '../protocol/index.js'
 import { computeEffectiveDefaultEnv } from './env-probes.js'
@@ -83,6 +87,7 @@ export function registerRuntimeActions(actions: ActionRegistry, deps: SwarmActio
         externalAgentsEnabled: cfgNow.externalAgentsEnabled !== false,
         defaultAgentEnv,
         effectiveDefaultEnv,
+        autoDispatch: deps.autoDispatch.getEffectiveConfig(),
       }
       return reply
     },
@@ -251,6 +256,143 @@ export function registerRuntimeActions(actions: ActionRegistry, deps: SwarmActio
         wsl: envState.wsl,
         pwsh: envState.pwsh,
         probedAt: Date.now(),
+      }
+      return reply
+    },
+  }, regOpts))
+
+  disposers.push(actions.define({
+    name: 'autoDispatch.evaluate',
+    auth: 'owner',
+    bindings: { rpc: 'evaluateAutoDispatch' },
+    handler(raw) {
+      const args = asPayloadRecord(raw)
+      const prompt = capText(args.prompt, 16_384)
+      if (prompt === undefined) {
+        throw SwarmActionError.badRequest('prompt 必须为非空字符串')
+      }
+      const modeArg = args.mode
+      if (modeArg !== undefined && modeArg !== 'off' && modeArg !== 'suggest' && modeArg !== 'auto') {
+        throw SwarmActionError.badRequest("mode 必须为 'off'、'suggest' 或 'auto'")
+      }
+      const thresholdArg = args.threshold
+      if (
+        thresholdArg !== undefined
+        && (typeof thresholdArg !== 'number' || !Number.isFinite(thresholdArg) || thresholdArg < 0 || thresholdArg > 100)
+      ) {
+        throw SwarmActionError.badRequest('threshold 必须为 0–100 的有效数字')
+      }
+      const sessionIdOpt = parseSessionIdOpt(args.sessionId) ?? undefined
+      const resolvedSession = sessionIdOpt !== undefined ? deps.resolveSession(sessionIdOpt).session : undefined
+      let safeCwdArg: string | undefined
+      if (args.cwd !== undefined) {
+        if (typeof args.cwd !== 'string' || args.cwd.includes('\0')) {
+          throw SwarmActionError.badRequest('cwd 必须为不含 NUL 字节的有效路径字符串')
+        }
+        const trimmedCwd = args.cwd.trim()
+        if (trimmedCwd.length > 1_024) {
+          throw SwarmActionError.badRequest('cwd 长度超出限制（<=1024）')
+        }
+        if (trimmedCwd.startsWith('\\\\') || trimmedCwd.startsWith('//')) {
+          throw SwarmActionError.badRequest('cwd 禁止使用 UNC 网络路径')
+        }
+        if (trimmedCwd.length > 0) {
+          safeCwdArg = trimmedCwd
+        }
+      }
+      const cwd = resolvedSession?.header.cwd ?? safeCwdArg
+      const force = args.force === true
+      const fromHandoff = args.fromHandoff === true
+      const effectiveMode: AutoDispatchMode = modeArg ?? deps.autoDispatch.getEffectiveConfig().mode
+      const decision = deps.autoDispatch.evaluate({
+        prompt,
+        ...(sessionIdOpt !== undefined ? { sessionId: sessionIdOpt } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(modeArg !== undefined ? { modeOverride: modeArg } : {}),
+        ...(thresholdArg !== undefined ? { thresholdOverride: Math.round(thresholdArg) } : {}),
+        force,
+        fromHandoff,
+        source: 'rpc',
+      })
+      const reply: EvaluateAutoDispatchReply = { ok: true, mode: effectiveMode, decision }
+      return reply
+    },
+  }, regOpts))
+
+  disposers.push(actions.define({
+    name: 'autoDispatch.setMode',
+    auth: 'owner',
+    bindings: { rpc: 'setAutoDispatchMode' },
+    async handler(raw) {
+      const args = asPayloadRecord(raw)
+      const modeArg = args.mode
+      if (modeArg !== 'off' && modeArg !== 'suggest' && modeArg !== 'auto') {
+        throw SwarmActionError.badRequest("mode 必须为 'off'、'suggest' 或 'auto'")
+      }
+      if (
+        args.threshold !== undefined
+        && (typeof args.threshold !== 'number' || !Number.isFinite(args.threshold) || args.threshold < 0 || args.threshold > 100)
+      ) {
+        throw SwarmActionError.badRequest('threshold 必须为 0–100 的有效数字')
+      }
+      if (args.escalationEnabled !== undefined && typeof args.escalationEnabled !== 'boolean') {
+        throw SwarmActionError.badRequest('escalationEnabled 必须为布尔值')
+      }
+      if (
+        args.escalationContextTokens !== undefined
+        && (typeof args.escalationContextTokens !== 'number' || !Number.isFinite(args.escalationContextTokens) || args.escalationContextTokens < 0)
+      ) {
+        throw SwarmActionError.badRequest('escalationContextTokens 必须为非负整数')
+      }
+      if (
+        args.escalationTestFailures !== undefined
+        && (typeof args.escalationTestFailures !== 'number' || !Number.isFinite(args.escalationTestFailures) || args.escalationTestFailures < 1)
+      ) {
+        throw SwarmActionError.badRequest('escalationTestFailures 必须为 >= 1 的整数')
+      }
+      const autoDispatch = deps.autoDispatch.updateRuntimeConfig({
+        mode: modeArg,
+        ...(typeof args.threshold === 'number' ? { threshold: args.threshold } : {}),
+        ...(typeof args.escalationEnabled === 'boolean' ? { escalationEnabled: args.escalationEnabled } : {}),
+        ...(typeof args.escalationContextTokens === 'number' ? { escalationContextTokens: args.escalationContextTokens } : {}),
+        ...(typeof args.escalationTestFailures === 'number' ? { escalationTestFailures: args.escalationTestFailures } : {}),
+      })
+
+      let persisted = false
+      let warning: string | undefined
+      if (args.persist !== false) {
+        const editor = deps.ctx.get('configEditor')
+        if (editor !== undefined) {
+          try {
+            const entry = editor.entries().find(
+              e => e.options.id === 'dsh-swarm' || e.options.name === 'dsh-swarm',
+            )
+            if (entry !== undefined) {
+              await editor.edit(entry, current => ({
+                ...current,
+                autoDispatchMode: autoDispatch.mode,
+                autoDispatchThreshold: autoDispatch.threshold,
+                autoEscalationEnabled: autoDispatch.escalationEnabled,
+                autoEscalationContextTokens: autoDispatch.escalationContextTokens,
+                autoEscalationTestFailures: autoDispatch.escalationTestFailures,
+              }))
+              persisted = true
+            } else {
+              warning = '未在当前 profile 中找到 dsh-swarm 配置项，已仅在运行时生效。'
+            }
+          } catch (err) {
+            warning = `配置持久化失败（已在运行时生效）：${err instanceof Error ? err.message : String(err)}`
+          }
+        } else {
+          warning = '当前环境未挂载 configEditor，已仅在运行时生效。'
+        }
+      }
+
+      const reply: SetAutoDispatchModeReply = {
+        ok: true,
+        autoDispatch,
+        persisted,
+        ...(warning !== undefined ? { warning } : {}),
       }
       return reply
     },

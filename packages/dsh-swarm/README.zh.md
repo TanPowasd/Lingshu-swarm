@@ -24,7 +24,7 @@
    - **路径 A1 — GitHub Release `.tgz`（免克隆）：** 从 [GitHub Releases（`latest`）](https://github.com/TanPowasd/Lingshu-swarm/releases/latest) 下载 `.tgz`，用 `sha256sum` / `Get-FileHash` 与 `gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets` 返回的 `.digest` 实时比对（勿把包自身哈希硬编码进包内文档），一致后执行 `dsh plugin --profile web add <tgz路径>`。
    - **路径 A2 — 克隆仓库（`lib/` 已预构建）：** 在仓库根目录优先先跑 `-DryRun` / `--dry-run`，配合 `-SkipBuild` / `--skip-build` 秒装。Windows：`.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild`（仅在用户明确批准后加 `-Yes`）。WSL2/Linux（必须克隆至原生 ext4，严禁 `/mnt/c` 或 `/mnt/f`）：`bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build`（非交互仅在用户批准后加 `--yes`）。也可直接执行 `dsh plugin --profile web add ./packages/dsh-swarm`（自动通过 `cordis.patch.yml` 挂载 `id: dsh-swarm`）。
    - **路径 B — 隔离沙盒：** Windows（全新克隆需先在 `env\win\` 就位 `node.exe` `v24.24.0` 与 `npm ci`）：`.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent` -> `.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7` -> `.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen`。WSL2 原生 ext4（`~/Lingshu-swarm`）：`bash env/wsl/setup-wsl.sh`（或 `.\scripts\dsh-wsl.ps1 -Setup`）-> `bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build` -> `bash scripts/dev-web-wsl.sh --skip-build --no-open`。
-4. **安装后强制自检：** 验证 `--dump-config` 包含 `id: dsh-swarm`（启用 `-RequirePwsh7` 时含 `pwsh-sandbox`）；从源码安装时确认 `lib/{index.js,protocol.js,client.js}` 存在；*（可选，在原生盘执行 `npm install --legacy-peer-deps` 后）* 运行 `npx vitest run test/unit.test.ts`（`49/49` 通过）；确认无残留后台 `dsh`/`node`/`pwsh` 进程。
+4. **安装后强制自检：** 验证 `--dump-config` 包含 `id: dsh-swarm`（启用 `-RequirePwsh7` 时含 `pwsh-sandbox`）；从源码安装时确认 `lib/{index.js,protocol.js,client.js}` 存在；*（可选，在原生盘执行 `npm install --legacy-peer-deps` 后）* 运行 `npx vitest run test/unit.test.ts`（`52/52` 通过）；确认无残留后台 `dsh`/`node`/`pwsh` 进程。
 5. **AI 避坑铁律：** 未经许可绝不碰 `~/.dsh`/`.agents`；Windows 避开 `&&`/`||` 与 PS 5.1 编码/引号陷阱；WSL2 严禁在 `/mnt/c` 或 `/mnt/f` 安装 Linux `node_modules` 或跑 worktree；严禁混用 Windows 与 Linux `node_modules`。完整可复制脚本片段见 [`README.zh.md`](../../README.zh.md)。
 
 ---
@@ -39,11 +39,11 @@
 
 ### 模块化微内核架构（Phase E）
 
-`packages/dsh-swarm/src/` 基于零循环依赖微内核构建（`src/index.ts` `126L`、`14` 个向后兼容薄根门面 `7L–16L`、`112` 个后端 `.ts` 文件 `<= 646L`、`11` 个 UI 文件原封未动；完整 DAG 见 [`docs/dsh-swarm-architecture.zh.md`](../../docs/dsh-swarm-architecture.zh.md) §0）：
+`packages/dsh-swarm/src/` 基于零循环依赖微内核构建（`src/index.ts` `129L`、`14` 个向后兼容薄根门面 `7L–16L`、`115` 个后端 `.ts` 文件 `<= 646L`、`11` 个 UI 文件；完整 DAG 见 [`docs/dsh-swarm-architecture.zh.md`](../../docs/dsh-swarm-architecture.zh.md) §0）：
 
-- **`src/kernel/`：** `SwarmKernel`（拓扑启动、`ServiceToken<T>` 依赖注入、逆序 `dispose()`）、`DshHookGateway`（纳管全部 `15` 个 `DSH_MANAGED_EVENTS` 的唯一 Cordis Hook 网关，按 `guard -> policy -> bridge -> telemetry` 排布并支持 `disposeScope()`）、`ActionRegistry`（统一鉴权 + Zod 校验 + `SwarmActionError`，支撑全部 `27` 个 RPC/工具/命令）以及 `SwarmEventBus`（`18` 个强类型事件 + `4` 个瀑布流）。
-- **`src/protocol/*` 与 `src/modules/*`（`L0`–`L4` 共 `11` 个 DAG 模块）：** `proc`（唯一 OS 原语出口：`pwsh 7`、`wsl.exe`、`taskkill`、环境脱敏）、`prompt`、`store-board`、`router`、`workspace`、`runners`（含零密钥 stdio 隧道回环 `wsl-llm-bridge.ts`）、`telemetry-sse`、`shadow-verify`（含 `batch.ts` 多树联合原子 `verifyAndLandBatch`）、`human-loop`、`orchestrator` 以及 `src/adapter/`（`api-adapters`，含解耦单飞 `waitForInitialWslProbe`）。
-- **扩展方式：** 编写实现 `{ id, dependsOn, setup(kctx) }` 的 `SwarmModule` 注册到 `SwarmKernel`，通过 `createServiceToken<T>(...)` 暴露服务，经 `kctx.hooks.on(..., { phase, scope })` 订阅生命周期，经 `kctx.actions.define(...)` 注册统一动作。全部 `4` 项架构红线已固化于 `test/unit.test.ts`（v5 `9/9` 套件、`142/142` 用例）。`muyusvip / deepseek-v4.1-flash` 真机 A/B 实测与诚实盈亏边界见 [`docs/env-verification-report.zh.md`](../../docs/env-verification-report.zh.md) §6.5。
+- **`src/kernel/`：** `SwarmKernel`（拓扑启动、`ServiceToken<T>` 依赖注入、逆序 `dispose()`）、`DshHookGateway`（纳管全部 `15` 个 `DSH_MANAGED_EVENTS` 的唯一 Cordis Hook 网关，按 `guard -> policy -> bridge -> telemetry` 排布并支持 `disposeScope()`）、`ActionRegistry`（统一鉴权 + Zod 校验 + `SwarmActionError`，支撑全部 **`29`** 个 RPC/工具/命令）以及 `SwarmEventBus`（`20` 个强类型事件 + `4` 个瀑布流）。
+- **`src/protocol/*` 与 `src/modules/*`（`L0`–`L4` 共 `12` 个 DAG 模块）：** `proc`（唯一 OS 原语出口：`pwsh 7`、`wsl.exe`、`taskkill`、环境脱敏）、`prompt`、`store-board`、`router`、`workspace`、`runners`（含零密钥 stdio 隧道回环 `wsl-llm-bridge.ts`）、`telemetry-sse`、`shadow-verify`（含 `batch.ts` 多树联合原子 `verifyAndLandBatch`）、`human-loop`、**`auto-dispatch`**（`scorer.ts`、`escalation.ts`、`index.ts` — `< 5ms` 零 Token 评分、默认 `suggest` Choice Card、`auto` 小任务降级与单代理动态升级）、`orchestrator` 以及 `src/adapter/`（`api-adapters`，含解耦单飞 `waitForInitialWslProbe`）。
+- **扩展方式：** 编写实现 `{ id, dependsOn, setup(kctx) }` 的 `SwarmModule` 注册到 `SwarmKernel`，通过 `createServiceToken<T>(...)` 暴露服务，经 `kctx.hooks.on(..., { phase, scope })` 订阅生命周期，经 `kctx.actions.define(...)` 注册统一动作。全部 `4` 项架构红线已固化于 `test/unit.test.ts`（**双端 `9/9` 套件、`148/148` 用例**，Windows `147.39s`、WSL2 ext4 `29.58s`）。`muyusvip / deepseek-v4.1-flash` 真机 A/B 与 `auto-dispatch` 实测见 [`docs/env-verification-report.zh.md`](../../docs/env-verification-report.zh.md) §6.5–§6.6。
 
 ---
 
@@ -102,6 +102,8 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 | `/handoff --fast <任务目标>` | **极速模式 (`fast`)**：别名 `--mode=fast`；跳过需求澄清（`grill-me`），直接拆解执行并验证 |
 | `/handoff --boost <任务目标>` | **Boost 攻坚模式 (`boost`)**：别名 `--mode=boost`；对核心难点与验收环节启用 `tier: "boost"`（`critic` / `verifier` / 失败升档）与严格质疑修复循环 |
 | `/handoff --team <任务目标>` | **Teamwork 团队规划模式 (`teamwork`)**：等价别名 `--teamwork` / `--mode=team` / `--mode=teamwork`；先用 `swarm{action:"plan"}` 建立结构化里程碑、依赖与验收标准，再并行推进 |
+| `/handoff --force <任务目标>` | 强制启动 Swarm，即使 `autoDispatchMode: 'auto'` 判定该任务为小任务也不降级 |
+| `/swarm auto <任务目标>` | 显式调用 `< 5ms` 零 Token `auto-dispatch` 评估器（`'auto'` 模式下小任务直接以单代理干净执行） |
 | `/handoff status`（或 `状态` / 留空） | 输出简体中文实时状态表（模式、进度、活跃成员与最近 5 条消息板记录） |
 | `/handoff pause`（或 `暂停`） | 暂停当前所有协作任务与工作成员 |
 | `/handoff resume [补充说明]`（或 `继续 [说明]`） | 恢复已暂停的协作，并可附带新的用户指令唤醒协调者 |
@@ -196,6 +198,11 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 | `pwsh7Path` | `string`（可选） | *未设置* | 便携版 `pwsh.exe` 显式路径覆盖（如 `env/win/pwsh/pwsh.exe`） |
 | `requirePwsh7` | `boolean` | `false` | Windows 沙盒命令缺少 PowerShell 7.4+ 时是否快速失败 |
 | `minFreeMemMb` | `integer` (`>= 128`) | `512` | `SystemLoadMonitor` 执行的最小可用系统内存阈值（MB） |
+| `autoDispatchMode` | `'off' \| 'suggest' \| 'auto'` | `'suggest'` | 零 Token 回合前自动分诊模式（`'suggest'` 弹一键 Choice Card；`'auto'` 自动启蜂群 / 小任务降级单代理） |
+| `autoDispatchThreshold` | `integer` (`0..100`) | `60` | 触发 Swarm 建议或自动启动的确定性评分阈值 |
+| `autoEscalationEnabled` | `boolean` | `true` | 是否在非蜂群根会话开启去重动态升级 Choice Card（`autoesc-*`，15 分钟冷却） |
+| `autoEscalationContextTokens` | `integer` (`>= 0`) | `60000` | 触发动态升级建议的单代理上下文 Token 阈值 |
+| `autoEscalationTestFailures` | `integer` (`>= 1`) | `2` | 同一测试/构建命令连续失败触发升级建议的次数阈值 |
 
 ---
 
@@ -225,7 +232,7 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 
 ## 6. 作用域 4 工具契约（LLM 极简工具面 vs 人类专属逃生阀）
 
-为最大限度压缩固定上下文开销（`Compact-3k` 峰值 Token 较单代理 `-33.8%`，`Std-12k` 达 `-60.4%`），LLM 可见工具面进行了极致瘦身，同时 **100% 保留全部 27 个 Web UI RPC 与 `/handoff` 斜杠命令**（由 `test/unit.test.ts` 中的 Schema 预算门禁永久锁死）：
+为最大限度压缩固定上下文开销（`Compact-3k` 峰值 Token 较单代理 `-33.8%`，`Std-12k` 达 `-60.4%`），LLM 可见工具面进行了极致瘦身，同时 **100% 保留全部 29 个 Web UI RPC 与 `/handoff` 斜杠命令**（由 `test/unit.test.ts` 中的 Schema 预算门禁永久锁死）：
 
 - **协调者 `swarm`（JSON Schema `<= 2,200 chars`）：** 8 个 action（`title | plan | add | land | model | kill | status | models`）、15 个参数（`force?: boolean` 用于强制终止含未合入改动的成员）。激活期间自动禁配已解除武装的 `create_goal`/`update_goal`/`get_goal`，保留 `ask_user_question` 与仅限根协调者的 `notebook_recall`。
 - **Worker / Verifier / Critic `swarm`（JSON Schema `<= 1,400 chars`）：** 6 个 action（进一步移出 `title`/`plan`）、13 个参数（进一步省略 `title`/`planItems`）。
@@ -255,9 +262,9 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
    - **依赖图与蜂巢（Hive & DAG）：** 内置 `HiveDagView`，呈现温暖平顶六边形蜂巢、金色中心蜂王、绿色周长完成进度环、六角内底边运行时徽标（`Claude` / `Codex·WSL`）、消息飞弧与 `⏮ / ◀ / ▶` + **`3px` 细轨回放器**，并支持 **依赖图 DAG** 与 **双视图** 切换。
    - **算力与环境侧滑抽屉（`● 算力与环境`）：** `min(100%, 460px)` 滑出抽屉，含 `3` 个标签页（**`模型路由`**、**`异构 Agent`**、**`执行底座`**）、`4` 张路由预设卡、实时探针与可选只读 **CC Switch SQLite 导入**。
 3. **安全截图路由：** `/api/dsh-swarm/artifact?sessionId=<id>&path=<path>` 仅允许本机所有者（`auth: 'required'`）访问双托管根（`resolvedRootCwd | nativeWtRoot`）内的 `.png/.jpg/.jpeg/.webp/.svg` 图片（上限 `20 MiB`），强制 `realpathSync.native` 越狱拦截、`X-Content-Type-Options: nosniff` 与 SVG 严格 `CSP` 沙盒。
-4. **实时遥测 SSE 路由与 27 个 `/dsh-swarm` RPC 端点：**
-   - **SSE 实时流：** `GET /api/dsh-swarm/events?sessionId=<id>`（`auth: 'required'`、仅限所有者、`MAX_SSE_CONNECTIONS = 32`、订阅 `peer.signal` 吊销断流，建连即推 `"v":1` 快照并 500ms 节流合并，0 JSONL 写入；前端仅在 `status` 为 `'active'` 或 `'paused'` 时建立连接）。
-   - **直连 RPC（`POST /dsh-swarm/<method>`）：** `getState`、`getTelemetry`、`pause`、`resume`、`cancel`、`postHumanMessage`、`landWorker`、`landMember`、`previewLand`、`getFileDiff`、`rollbackLand`、`boostWorker`、`killWorker`、`killMember`、`steerWorker`、`rejectAndRetryWorker`、`resolveApproval`、`getBoardPage`、`exportReport`、`getEnvironment`、`applyRoutingPreset`、`probeRoutes`、`switchMemberModel`、`importCcSwitch`、`relayToWorker`、`answerQuestion`、`probeAgents`。
+4. **实时遥测 SSE 路由与 29 个 `/dsh-swarm` RPC 端点：**
+   - **SSE 实时流：** `GET /api/dsh-swarm/events?sessionId=<id>`（`auth: 'required'`、仅限所有者、`MAX_SSE_CONNECTIONS = 32`、订阅 `peer.signal` 吊销断流，建连即推 `"v":1` 快照并 500ms 节流合并，0 JSONL 写入；前端经共享遥测 store 在 `status` 为 `'active'`/`'paused'` 或存在非蜂群 `pendingQuestion` Choice Card 时建立连接）。
+   - **直连 RPC（`POST /dsh-swarm/<method>`）：** `getState`、`getTelemetry`、`pause`、`resume`、`cancel`、`postHumanMessage`、`landWorker`、`landMember`、`previewLand`、`getFileDiff`、`rollbackLand`、`boostWorker`、`killWorker`、`killMember`、`steerWorker`、`rejectAndRetryWorker`、`resolveApproval`、`getBoardPage`、`exportReport`、`getEnvironment`、`applyRoutingPreset`、`probeRoutes`、`switchMemberModel`、`importCcSwitch`、`relayToWorker`、`answerQuestion`、`probeAgents`、`evaluateAutoDispatch`、`setAutoDispatchMode`。
 
 ---
 

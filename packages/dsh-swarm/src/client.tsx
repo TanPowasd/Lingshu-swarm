@@ -1371,8 +1371,13 @@ export function SwarmPanel({
   const summaryProjected = useSessionProjection<SwarmSummaryView>(bridges, sessionId, SUMMARY_PROJECTION_KEY)
   const [fallbackState, setFallbackState] = useState<SwarmStateView | null>(null)
   const effectiveStatus = projected?.status ?? fallbackState?.status ?? summaryProjected?.status
-  const telemetryEnabled = effectiveStatus === 'active' || effectiveStatus === 'paused'
+  const telemetryEnabled = Boolean(sessionId)
   const telemetry = useLiveTelemetry(bridges, sessionId, telemetryEnabled)
+  const [resolvedQuestionId, setResolvedQuestionId] = useState<string | null>(null)
+  const rawPendingQuestion = telemetry?.pendingQuestion ?? null
+  const pendingQuestion = rawPendingQuestion && rawPendingQuestion.id !== resolvedQuestionId
+    ? rawPendingQuestion
+    : null
 
   const [mainTab, setMainTab] = useState<MainTab>(defaultTab)
   const [olderPosts, setOlderPosts] = useState<readonly BoardMessage[]>([])
@@ -1489,6 +1494,7 @@ export function SwarmPanel({
     setSwitchProviderInput('')
     setRelayMember(null)
     setRelayNote('')
+    setResolvedQuestionId(null)
     setError('')
     setNotice('')
   }, [sessionId])
@@ -1790,8 +1796,14 @@ export function SwarmPanel({
 
   const handleAnswerQuestion = (questionId: string, answer: string, selectedOptionIds?: readonly string[]) => {
     void callRpc(`answer-${questionId}`, 'answerQuestion', { sessionId, questionId, answer, selectedOptionIds }, (r) => {
-      if (r.ok && r.resolved) setNotice('已提交回复，协作将继续推进。')
-      else setError(r.error || '提交答复失败，可能问题已过期。')
+      if (r.ok && r.resolved) {
+        setResolvedQuestionId(questionId)
+        const isAutoCard = questionId.startsWith('autodisp-') || questionId.startsWith('autoesc-')
+        setNotice(isAutoCard ? '已提交选择。' : '已提交回复，协作将继续推进。')
+        if (isAutoCard) refreshState()
+      } else {
+        setError(r.error || '提交答复失败，可能问题已过期。')
+      }
     })
   }
 
@@ -2036,6 +2048,24 @@ export function SwarmPanel({
           <div className="sw-banner sw-banner-info" role="status">
             <span style={{ flex: 1 }}>{notice}</span>
             <button type="button" onClick={() => setNotice('')}>知道了</button>
+          </div>
+        )}
+        {pendingQuestion && (
+          <div className="sw-idle-triage">
+            <TriageInbox
+              pendingQuestion={pendingQuestion}
+              awaitingHuman={null}
+              routeHealth={[]}
+              plan={[]}
+              members={[]}
+              nowMs={nowMs}
+              busy={busyKey !== null}
+              onAnswerQuestion={handleAnswerQuestion}
+              onResolveApproval={handleResolveApproval}
+              onFocusQuestion={() => (bridges.focusComposer ? bridges.focusComposer(sessionId) : focusHostComposer())}
+              onOpenEnvDrawer={openEnvDrawer}
+              onPreviewLand={(member) => setLandTarget(member)}
+            />
           </div>
         )}
         <div className="sw-empty sw-launchpad">
@@ -3008,7 +3038,7 @@ export function SwarmPanel({
           <>
             {/* 0. Mira 3-Stage "Needs You" Triage Inbox (returns null when empty -> 0 height) */}
             <TriageInbox
-              pendingQuestion={telemetry?.pendingQuestion ?? null}
+              pendingQuestion={pendingQuestion}
               awaitingHuman={awaitingHuman}
               routeHealth={telemetry?.routeHealth}
               plan={state.plan}

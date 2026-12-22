@@ -948,6 +948,8 @@ describe('2. /dsh-swarm RPC authentication, authorization & input validation', (
     'relayToWorker',
     'answerQuestion',
     'probeAgents',
+    'evaluateAutoDispatch',
+    'setAutoDispatchMode',
   ] as const
 
   it('2.1 rejects non-owner peers (guest, anonymous, missing principal) on EVERY /dsh-swarm RPC method', async () => {
@@ -1056,6 +1058,24 @@ describe('2. /dsh-swarm RPC authentication, authorization & input validation', (
         })
         expect(blankRes.ok).toBe(false)
         if (!blankRes.ok) expect(blankRes.error.code).toBe('BAD_REQUEST')
+
+        // 2b. Auto-dispatch RPC bounds validation (mode, threshold, escalation counters)
+        for (const badAuto of [
+          { mode: 'yolo' },
+          { mode: 'auto', threshold: 101 },
+          { mode: 'auto', threshold: -1 },
+          { mode: 'auto', threshold: Number.NaN },
+          { mode: 'auto', escalationContextTokens: -10 },
+          { mode: 'auto', escalationTestFailures: 0 },
+          { mode: 'auto', escalationEnabled: 'yes' },
+        ]) {
+          const badRes = await h.callRpc('setAutoDispatchMode', badAuto)
+          expect(badRes.ok, `setAutoDispatchMode should reject ${JSON.stringify(badAuto)}`).toBe(false)
+          if (!badRes.ok) expect(badRes.error.code).toBe('BAD_REQUEST')
+        }
+        const badEval = await h.callRpc('evaluateAutoDispatch', { prompt: '   ', mode: 'suggest' })
+        expect(badEval.ok).toBe(false)
+        if (!badEval.ok) expect(badEval.error.code).toBe('BAD_REQUEST')
 
         // 3. Empty `channel: ""` must NOT drop record from projection or desync `boardHeadSeq`!
         const emptyChanRes = await h.callRpc('postHumanMessage', {

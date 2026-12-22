@@ -2,7 +2,7 @@
 
 - **Project:** `Lingshu-swarm` (`dsh-swarm` `/handoff` kernel for `@deepseek-ai/dsh`)
 - **Workspace:** `f:\Code\Ai产物\Lingshu-swarm`
-- **Verification Date (UTC):** `2026-12-19` (Windows Phase 1) · `2026-12-20` (WSL2 Live) · `2026-12-21` (Phase D `129/129`) · `2026-12-22` (Phase E `133/133` + v5 Live `muyusvip` A/B & `142/142`)
+- **Verification Date (UTC):** `2026-12-19` (Windows Phase 1) · `2026-12-20` (WSL2 Live) · `2026-12-21` (Phase D `129/129`) · `2026-12-22` (Phase E `133/133` + v5 `142/142` + `auto-dispatch` `148/148`)
 - **Overall Phase 1 Gate Verdict:** **PASS** (`100%` live Windows verification + `100%` live WSL2 `Ubuntu-24.04` verification + `100%` SDK source-code audit; `0` deferred items)
 
 ---
@@ -239,3 +239,23 @@ All findings below were flagged during review (`#15`) and fixed/re-verified by `
   5. `agent: 'dsh'` bypassing `auto -> wsl:dsh` (added explicit `host:dsh` override).
   6. `orchestrator/lifecycle.ts:121` falsely blocking built-in `wsl:dsh` when `externalAgentsEnabled: false`.
 - **v5 Isolation & Cleanup:** `C:\Users\TanPowasd\.dsh` (`2026-12-18T12:54:30.0659232Z`, `52`) & `.agents` (`2026-12-13T06:13:45.5401746Z`, `2`) untouched; WSL `wt`/`wt-repos`/`tmp` `0`, `sessions`/`~/.dsh`/`~/.agents` `ABSENT`, `0` lingering processes on both OSes. *(Note: `C:\Users\TanPowasd\.codex` updated at `14:13:06Z` from unrelated background host activity; `v4`/`v5` had zero `codex` calls.)*
+
+### 6.6 `auto-dispatch` Module & Dual-Platform `148/148` Gate (`2026-12-22`)
+
+- **Bit-for-Bit Bundle Parity (`WIN == WSL2 ext4`):** `src/index.ts` `129L <= 180L`; `115/115` backend `.ts` files `BOM=false`, `CR=0`, `asAny=0`, `rawCtxOn=0`, `procLeak=0`, zero circular deps, max `646L <= 650L`.
+  - `lib/client.js`: `683,294 B` | `sha256=3d1f9e108e8e7b7be1775778f48d6143016f08e399dede1401f1389d8f3dd21c`
+  - `lib/index.js`: `798,681 B` | `sha256=a0e72f83b2c4b3cdd25e77dc80c8f832af7c02db64702f6b283f4be76aa90979`
+  - `lib/protocol.js`: `40,229 B` | `sha256=4ae1b539481b776186cdf330a2257de0d51cd91131cfd21e7eaec4a711585c3f`
+- **Dual-Platform Sequential Regression (`9/9` Suites, `148/148` PASS; `0` Cloud Tokens / `$0.0000` / `¥0.0000`):**
+  - Breakdown: `unit 52` + `ui-ux 27` + `security-fault 17` + `integration 14` + `prompt-eval 12` + `llmnotbook-compat 12` + `handoff-journeys 8` + `stress 5` + `e2e-web 1`.
+  - **WSL2 ext4 (`--no-file-parallelism`):** **`148/148` PASS in `29.58s`** (total sync/SHA/test stage `44.69s`).
+  - **Windows (`--no-file-parallelism`):** **`148/148` PASS in `147.39s`**.
+- **Live `muyusvip / deepseek-v4.1-flash` End-to-End `auto-dispatch` Proof (`externalAgentsEnabled: false`):**
+
+| Case | Scenario / Config | Outcome | Wall | Tokens (`in` / `cacheRead` / `out`, KV Hit) | Valley USD (`¥@7.2` / `¥直`) | Peak USD (`¥@7.2` / `¥直`) |
+|---|---|---|---:|---:|---:|---:|
+| **Case 1** | `/swarm auto` small task (`src/math.mjs` + `test/math.test.mjs`) | Downgraded cleanly to single-agent (`swarmStarted: false`), `node --test 7/7 PASS` | `36.93s` (`257 tok/s`) | `89,256` (`17,113` / `68,096` / `4,047`, `79.92%`) | `$0.00520` (`¥0.0374` / `¥0.0347`) | `$0.01040` (`¥0.0749` / `¥0.0693`) |
+| **Case 2 (v2)** | Default `autoDispatchMode: 'suggest'`, fresh non-swarm chat (`state === null`, no `/handoff`) | Choice Card popped in **`0.27s`** (`评分 80`, `一键启动 Swarm（推荐 3 工蜂）` / `继续单代理` / `本次会话不再提示`), `hasFakeActivePill: false`, clicked `继续单代理` -> `cardCleared: true`, `EnvDrawer` hot-writes verified, `0` console/page errors | `23.19s` (`2.61s` ready, `0.27s` card) | `0` (stopped right after clearing card) | `$0.0000` (`¥0.0000`) | `$0.0000` (`¥0.0000`) |
+| **Case 1+2 Subtotal** | Combined live `auto-dispatch` smoke runs (Wave 4A + 4A-2) | `100%` PASS | — | **`153,724`** | `$0.01006` (`¥0.0725` / `¥0.0671`) | `$0.02013` (`¥0.1449` / `¥0.1342`) |
+
+- **Isolation & Cleanup:** Windows global `.dsh` (`2026-12-18T12:54:30.0659232Z`, `52`) & `.agents` (`2026-12-13T06:13:45.5401746Z`, `2`) untouched; WSL `~/.dsh`, `~/.agents`, `sessions` `ABSENT`, `wt`/`wt-repos`/`tmp` `0`; `0` lingering processes on both OSes.

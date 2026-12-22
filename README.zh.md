@@ -10,6 +10,7 @@
 - **`boost`** — 真三档模型路由（`workerModel` / 默认模型 / `boostModel` + `SwarmRouter` 三态熔断器、4 套预设、`modelAllowlist`、粘性故障转移与可选只读 CC Switch SQLite 导入）与去偏见对抗验收循环
 - **`teamwork`** — 增量结构化任务清单（`plan` / `ownedPaths` / `blockedBy` / `acceptance`）、异构执行器（`agent`：`dsh`、`claude`、`codex`、`wsl:*`）、DAG 自动推进，以及落盘主树前的影子集成树自动验证队列
 - **`grill-me`（轻量门控）** — 遇到模糊目标且处于交互界面时，先查项目记忆与代码事实再通过原生 `ask_user_question` 最多提 3 个精炼选择题（`--fast` 或 headless 自动跳过）
+- **`auto-dispatch`（零 Token 回合前自动分诊，默认 `suggest`）** — 本地 `< 5ms` 评估器（实测 `0.03–0.06ms`，`0` LLM Token）在普通非蜂群会话非阻塞弹出 1-click Choice Card（`一键启动 Swarm` / `继续单代理` / `本次会话不再提示`），在 `auto` 模式下自动降级小任务（`/swarm auto <task>`），支持 `/handoff --force` 强开 Swarm 及单代理动态升级监测（`>= 60k` 上下文或测试连挂 `>= 2` 次）
 
 ---
 
@@ -128,7 +129,7 @@ bash scripts/dev-web-wsl.sh --skip-build --no-open
    - Windows 沙盒：`$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
    - WSL2 沙盒：`bash scripts/dsh-wsl.sh web --dump-config`
 2. 若从克隆仓库安装，确认 `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}` 三件套齐全。
-3. *（可选，仅在对应 OS 原生盘已执行 `npm install --legacy-peer-deps` 后）* 在 `packages/dsh-swarm` 运行 `npx vitest run test/unit.test.ts`（预期 `49/49` 全绿，含 4 项 Phase E 微内核门禁与 v5 WSL2/批合入单测）。
+3. *（可选，仅在对应 OS 原生盘已执行 `npm install --legacy-peer-deps` 后）* 在 `packages/dsh-swarm` 运行 `npx vitest run test/unit.test.ts`（预期 `52/52` 全绿，含 4 项 Phase E 微内核门禁、v5 WSL2/批合入与 `auto-dispatch` 单测）。
 4. 确认探测完成后无残留后台 `dsh`/`node`/`pwsh` 进程（探测时加 `--no-open`，结束后干净退出）。
 
 #### Step 5：AI 避坑铁律
@@ -216,7 +217,7 @@ bash scripts/dev-web-wsl.sh --dry-run --pass-deepseek-env --port 3200 --no-open
 
 ### 3. WSL2（`Ubuntu-24.04`）洁净隔离环境（已验证）
 
-WSL2 隔离运行时（`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`）已**完成真机验证**，锁定 Node.js `v24.24.0`、`pnpm@12.30.1` 与 `@deepseek-ai/dsh@0.3.0-rc.4`（v5 默认 WSL2 原生 ext4 全量 `9/9` 测试套件、`142/142` 用例 `30.18s` 全绿；`defaultAgentEnv: 'auto'` 经零密钥 stdio 隧道 `wsl-llm-bridge` 自动将内置 `dsh` 工蜂路由至 `wsl:dsh` 并支持 `swarm({ action: 'land', name: 'all' })` 联合原子批合入；详见 [`env/wsl/README.zh.md`](env/wsl/README.zh.md)、[`docs/env-verification-report.zh.md`](docs/env-verification-report.zh.md) §6.5 与 [`docs/dsh-swarm-architecture.zh.md`](docs/dsh-swarm-architecture.zh.md) §0）：
+WSL2 隔离运行时（`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`）已**完成真机验证**，锁定 Node.js `v24.24.0`、`pnpm@12.30.1` 与 `@deepseek-ai/dsh@0.3.0-rc.4`（双端全量 `9/9` 测试套件、**`148/148` 用例全绿** — WSL2 ext4 `29.58s`、Windows `147.39s`；`defaultAgentEnv: 'auto'` 经零密钥 stdio 隧道 `wsl-llm-bridge` 自动将内置 `dsh` 工蜂路由至 `wsl:dsh`，并支持 `swarm({ action: 'land', name: 'all' })` 联合原子批合入与可插拔 `auto-dispatch` 选择卡；详见 [`env/wsl/README.zh.md`](env/wsl/README.zh.md)、[`docs/env-verification-report.zh.md`](docs/env-verification-report.zh.md) §6.5–§6.6 与 [`docs/dsh-swarm-architecture.zh.md`](docs/dsh-swarm-architecture.zh.md) §0）：
 
 ```powershell
 # 1. 预检 WSL2 与初始化原生 ext4 隔离运行时（Node v24.24.0 + dsh 0.3.0-rc.4）
@@ -280,7 +281,7 @@ dsh plugin --profile web remove dsh-swarm
 
 | 路径 | 用途 |
 |---|---|
-| [`packages/dsh-swarm/`](packages/dsh-swarm/README.zh.md) | `dsh-swarm` 模块化微内核插件（`SwarmKernel`、`DshHookGateway`、`ActionRegistry`、`11` 模块 DAG、`14` 个薄门面、Host ESM + Browser `client.js` + 测试） |
+| [`packages/dsh-swarm/`](packages/dsh-swarm/README.zh.md) | `dsh-swarm` 模块化微内核插件（`SwarmKernel`、`DshHookGateway`、`ActionRegistry`、含 `auto-dispatch` 的 `12` 模块 DAG、`14` 个薄门面、Host ESM + Browser `client.js` + `148` 测试） |
 | [`scripts/dev-web-win.ps1`](scripts/dev-web-win.ps1) / [`scripts/dev-web-wsl.sh`](scripts/dev-web-wsl.sh) | Windows 与 WSL2 一键隔离 Web UI 构建与启动脚本 |
 | [`scripts/install-dsh-swarm-win.ps1`](scripts/install-dsh-swarm-win.ps1) | Windows 双模式安装器（默认 `sandbox`，显式 opt-in `global`） |
 | [`scripts/install-dsh-swarm-wsl.sh`](scripts/install-dsh-swarm-wsl.sh) | WSL / Linux 镜像双模式安装器（严格 LF） |

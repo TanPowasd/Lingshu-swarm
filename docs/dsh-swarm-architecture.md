@@ -10,19 +10,19 @@
 
 ## 0. Implemented Phase E Microkernel Architecture (Production Layout)
 
-Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` files into a zero-circular-dependency **modular microkernel** while keeping the browser UI (`src/client.tsx`, `src/ui/*`, 4 CSS layers), all `27` external `/dsh-swarm` RPCs, and all LLM tool schemas `100%` backward-compatible (`142/142` tests across `9` suites on v5).
+Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` files into a zero-circular-dependency **modular microkernel** while keeping all external `/dsh-swarm` RPCs (now **`29`** with `auto-dispatch`) and LLM tool schemas `100%` backward-compatible (**`148/148` tests across `9` suites on both Windows and WSL2 ext4**).
 
 ### 0.1 Before vs. After Refactoring Comparison
 
 | Dimension | Pre-Phase E (Monolithic Root Files) | Post-Phase E (Modular Microkernel) |
 |---|---|---|
-| **Plugin Entry (`src/index.ts`)** | `~1,300+` lines combining config, RPCs, HTTP/SSE, lifecycle & tool wiring | **`126` lines** pure topological assembly (`SwarmKernel.use(...)` + `boot()` + `dispose()`) |
-| **Root Backend Files** | `14` large flat `.ts` files (incl. `1,670`-line `protocol.ts`) | **`14` thin re-export facades (`7L–16L`)** + **`112` modular backend `.ts` files** (max **`646L`**, `<= 650L` cap) |
+| **Plugin Entry (`src/index.ts`)** | `~1,300+` lines combining config, RPCs, HTTP/SSE, lifecycle & tool wiring | **`129` lines** pure topological assembly (`SwarmKernel.use(...)` + `boot()` + `dispose()`) |
+| **Root Backend Files** | `14` large flat `.ts` files (incl. `1,670`-line `protocol.ts`) | **`14` thin re-export facades (`7L–16L`)** + **`115` modular backend `.ts` files** (max **`646L`**, `<= 650L` cap) |
 | **DSH Cordis Hook Wiring** | Scattered direct `ctx.on(...)` / `agent.ctx.on(...)` across modules | **Single gateway `src/kernel/hook-gateway.ts` (`DshHookGateway`)** covering all `15` `DSH_MANAGED_EVENTS` |
-| **API / Auth / Validation** | Separate per-handler auth & schema checks across RPC / tools / commands | **Unified `src/kernel/action-registry.ts` (`ActionRegistry`)** backing all `27` RPCs, tools & commands |
-| **Cross-Module Wiring** | Ad-hoc `attach*()` setter coupling | **`SwarmEventBus`** (`18` typed events, `4` waterfalls) + **`ServiceToken<T>`** DI (`provide`/`require`) |
+| **API / Auth / Validation** | Separate per-handler auth & schema checks across RPC / tools / commands | **Unified `src/kernel/action-registry.ts` (`ActionRegistry`)** backing all **`29`** RPCs, tools & commands |
+| **Cross-Module Wiring** | Ad-hoc `attach*()` setter coupling | **`SwarmEventBus`** (`20` typed events, `4` waterfalls) + **`ServiceToken<T>`** DI (`provide`/`require`) |
 | **OS Subprocess Primitives** | `wsl.exe`, `taskkill`, env scrubbing & distro regexes duplicated in callers | **Single exit `src/modules/proc/*`** (zero duplicate definitions outside `proc/`) |
-| **Browser UI (`src/client.tsx`, `src/ui/*`, CSS)** | `11` UI files (`lib/client.js`) | **Unchanged structure** (`11` UI files, `673,024 B`, `hasZod: false`, `hasNode: false`) |
+| **Browser UI (`src/client.tsx`, `src/ui/*`, CSS)** | `11` UI files (`lib/client.js`) | **`11` UI files** (`683,294 B`, `hasZod: false`, `hasNode: false`, incl. non-swarm Choice Card + `EnvDrawer` auto-dispatch controls) |
 
 ### 0.2 Four Microkernel Core Primitives (`src/kernel/`)
 
@@ -31,11 +31,11 @@ Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` 
 | **`SwarmKernel`** | `src/kernel/kernel.ts` | Topological module boot (`SwarmModule`: `id`, `dependsOn?`, `setup(kctx)`, `dispose?()`), cycle/missing-dep detection, setup rollback, typed `ServiceToken<T>` DI, scoped cleanup (`sessionScopeId`/`workerScopeId`), and reverse-order `dispose()`. |
 | **`DshHookGateway`** | `src/kernel/hook-gateway.ts` | **Sole Cordis hook gateway** for all `15` `DSH_MANAGED_EVENTS` (`6` waterfall incl. sync `AsyncIterable` `llm/stream`, `2` serial, `7` emit). Deterministic phases: **`guard` (`{ prepend: true }` FIFO) → `policy` → `bridge` → `telemetry`**. `disposeScope(scope)` detaches listeners automatically with zero leaks. |
 | **`ActionRegistry`** | `src/kernel/action-registry.ts` | Unified API engine (`define` / `invoke` / `invokeRpc` / `findByRpc` / `findByTool` / `findByCommand`) with auth tiers (`public` \| `owner` \| `coordinator` \| `internal`), Zod `inputSchema` validation, and standardized `SwarmActionError` codes (`BAD_REQUEST`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `UNLANDED_CHANGES`, `METHOD_NOT_FOUND`, `INTERNAL`). |
-| **`SwarmEventBus`** | `src/kernel/event-bus.ts` | Strongly typed internal event bus (`18` `SwarmEventMap` events + `4` `SwarmWaterfallMap` hooks: `route:select`, `worker:before-spawn`, `land:before-apply`, `prompt:enrich`). |
+| **`SwarmEventBus`** | `src/kernel/event-bus.ts` | Strongly typed internal event bus (`20` `SwarmEventMap` events incl. `autoDispatch:evaluated` & `autoDispatch:escalation` + `4` `SwarmWaterfallMap` hooks: `route:select`, `worker:before-spawn`, `land:before-apply`, `prompt:enrich`). |
 
-> **Schema Split (`src/protocol/*`):** The former `1,670`-line `src/protocol.ts` is now a `10L` facade re-exporting `src/protocol/{index,types,runtime,rpc,tools}.ts` (max `532L`), preserving `112/112` runtime exports, `27/27` `SWARM_RPC_METHODS`, and schema budgets (`swarmToolArgsSchema = 1,899 <= 2,200`, `workerSwarmToolArgsSchema = 1,229 <= 1,400`).
+> **Schema Split (`src/protocol/*`):** The former `1,670`-line `src/protocol.ts` is now a `10L` facade re-exporting `src/protocol/{index,types,runtime,rpc,tools}.ts` (max `532L`), preserving `112/112` legacy runtime exports, **`29` `SWARM_RPC_METHODS`** (incl. `evaluateAutoDispatch` & `setAutoDispatchMode`), and schema budgets (`swarmToolArgsSchema = 1,899 <= 2,200`, `workerSwarmToolArgsSchema = 1,229 <= 1,400`).
 
-### 0.3 Acyclic 11-Module DAG (`L0`–`L4`)
+### 0.3 Acyclic 12-Module DAG (`L0`–`L4`)
 
 | Layer | Module ID | `dependsOn` | Provided `ServiceToken<T>` | Responsibility |
 |---|---|---|---|---|
@@ -48,14 +48,15 @@ Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` 
 | **L1** | `telemetry-sse` | `['proc', 'store-board', 'router']` | `swarm.telemetry` | In-memory `LiveTelemetryHub`, `clearSessionGates` on scope disposal, watchdog evaluator & coalesced SSE stream |
 | **L2** | `shadow-verify` | `['proc', 'workspace']` | `swarm.shadowVerify` | Verified shadow integration worktree queue (`pwsh7` / `wsl-bash` / `posix-sh`) incl. atomic multi-tree `verifyAndLandBatch` (`batch.ts`) |
 | **L2** | `human-loop` | `['store-board', 'telemetry-sse']` | `swarm.humanLoop` | Worker `approval/request` countdown guard hooks & bidirectional Choice Card question bridge |
+| **L3** | `auto-dispatch` | `['store-board', 'human-loop', 'telemetry-sse']` | `swarm.autoDispatch` | Zero-token pre-turn task scoring (`scorer.ts`), 1-click Choice Card suggestions (`suggest` default), guarded auto-start (`auto`), `/swarm auto` downgrade, & solo-session dynamic escalation (`escalation.ts`) |
 | **L3** | `orchestrator` | `['proc', 'workspace', 'shadow-verify', 'prompt', 'store-board', 'router', 'runners', 'telemetry-sse', 'human-loop']` | `swarm.orchestrator` | Worker lifecycle, independent `:tombstone` & worker scope cleanup, 3-tier routing, failover, backpressure & cross-Agent relay |
-| **L4** | `api-adapters` | *All 10 L0–L3 modules* | `swarm.apiAdapters.workerHooks` | Unified `27`-RPC `ActionRegistry` actions, slash commands, HTTP/SSE/artifact adapter, lifecycle hooks & config reader |
+| **L4** | `api-adapters` | *All 11 L0–L3 modules* | `swarm.apiAdapters.workerHooks` | Unified **`29`-RPC** `ActionRegistry` actions, slash commands, HTTP/SSE/artifact adapter, lifecycle hooks & config reader |
 
 *Note: Within `api-adapters`, `board.attachTelemetry(telemetry)` and `board.bindUnlandedTreeChecker(...)` remain as explicit L4 bridge calls to keep `store-board` at L0 with zero upward dependency on `telemetry-sse` or `workspace`.*
 
 ### 0.4 Four Permanent Architecture Gates (`test/unit.test.ts`)
 
-1. **Single Hook Gateway, Single OS Primitive Exit & File-Size Ceilings:** `src/index.ts <= 180L` (`126L`), all `14` thin facades `<= 30L` (`7L–16L`), all modular backend `.ts` files `<= 650L` (`646L` max), zero direct `.on('agent|tools|llm|user-questions|approval|session/...')` outside `src/kernel/hook-gateway.ts`, and zero duplicate `wsl.exe` / `taskkill` / `SAFE_*DISTRO` / `scrub*Env` definitions outside `src/modules/proc/*`.
+1. **Single Hook Gateway, Single OS Primitive Exit & File-Size Ceilings:** `src/index.ts <= 180L` (`129L`), all `14` thin facades `<= 30L` (`7L–16L`), all `115` modular backend `.ts` files `<= 650L` (`646L` max), zero direct `.on('agent|tools|llm|user-questions|approval|session/...')` outside `src/kernel/hook-gateway.ts`, and zero duplicate `wsl.exe` / `taskkill` / `SAFE_*DISTRO` / `scrub*Env` definitions outside `src/modules/proc/*`.
 2. **`SwarmKernel` Topological Boot & Pluggability:** Verifies dependency-ordered `setup()`, custom module registration via `createServiceToken`, reverse-order `dispose()`, and deterministic rejection of circular dependencies.
 3. **`DshHookGateway` Phase Ordering & Scope Cleanup:** Verifies deterministic `guard -> policy -> bridge -> telemetry` dispatch order and zero remaining listeners after `disposeScope()`.
 4. **`ActionRegistry` Uniform Governance:** Verifies owner auth rejection (`FORBIDDEN`), Zod validation (`BAD_REQUEST`), typed error mapping (`CONFLICT`), and typed success envelope through `invokeRpc()`.
@@ -68,6 +69,15 @@ Live `muyusvip / deepseek-v4.1-flash` testing (`v1`–`v5`, [`docs/env-verificat
 - **Zero-Secret Stdio-Tunneled `wsl-llm-bridge` (`src/modules/runners/wsl-llm-bridge.ts` + `wsl-llm-wire.ts`):** Proxies WSL2 `wsl:dsh` model calls back to the Windows host over a multiplexed stdio loopback tunnel (`18 MiB` frame cap). Zero real API keys enter WSL2; ephemeral runtime temp files live under `$CLEAN_ROOT/runtime/tmp` (`0600`) and self-clean on exit.
 - **Atomic Batch Shadow Verification (`src/modules/shadow-verify/batch.ts` + `swarm({ action: 'land', name: 'all' })`):** Combines all unlanded worker worktrees in one shared shadow integration tree, runs `verifyCommand` exactly once (`wsl-bash` when any WSL member is present), aborts with zero `rootCwd` writes on conflict or failure, and lands each member with its own rollback bundle (reverse `rollbackLand` on partial commit error) — breaking cross-module single-tree verification deadlocks.
 - **Decoupled Single-Flight `waitForInitialWslProbe` (`src/adapter/env-probes.ts`):** Tracks WSL probing independently of slower `probeAvailableAgents` / `probePwshEnvironment` calls with retry-safe `.finally` cleanup (`12,000 ms` ceiling), cutting real cold-start probe latency from `6,423 ms` to **`130 ms` (`49x`)** and eliminating cold-start fallback races.
+
+### 0.6 Pluggable `auto-dispatch` Module (12th Microkernel Plugin)
+
+`src/modules/auto-dispatch/{scorer,escalation,index}.ts` adds zero-token task triage and solo-session escalation without touching the LLM prompt prefix:
+
+- **Zero-Token Deterministic Scorer (`scorer.ts`, `< 5ms`, measured `0.03–0.06ms`):** Hard-vetoes pure Q&A and trivial single-file edits while boosting multi-module parallel edits, independent security/review audits, and architecture refactors (`0` scheduler LLM tokens).
+- **Default `autoDispatchMode: 'suggest'` (`'off' | 'suggest' | 'auto'`):** In ordinary non-swarm chats (`state === null`), emits a non-blocking 1-click Choice Card (`autodisp-*`: **`一键启动 Swarm`** / **`继续单代理`** / **`本次会话不再提示`**) above the composer with zero fake active-swarm pills. Hot-switchable inside **`EnvDrawer` → `执行底座`** (`setAutoDispatchMode` RPC). `/handoff --force` forces Swarm; `/swarm auto <task>` evaluates explicitly; in `'auto'` mode, `/handoff <small task>` automatically downgrades straight to single-agent to save tokens.
+- **Default `autoEscalationEnabled: true` (`escalation.ts`):** Monitors solo root sessions and fires a deduplicated Choice Card (`autoesc-*`, `15 min` cooldown) when context reaches `>= 60,000` tokens or the same test/build command fails `>= 2` consecutive times.
+- **Protocol & Security:** Adds `evaluateAutoDispatch` and `setAutoDispatchMode` (`SWARM_RPC_METHODS = 29`, `owner` auth, strict boundary validation + UNC/NUL `cwd` rejection) and emits `autoDispatch:evaluated` / `autoDispatch:escalation` on `SwarmEventBus`.
 
 ---
 

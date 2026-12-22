@@ -2,7 +2,7 @@
 
 - **项目：** `Lingshu-swarm`（面向 `@deepseek-ai/dsh` 的 `dsh-swarm` `/handoff` 内核）
 - **工作区：** `f:\Code\Ai产物\Lingshu-swarm`
-- **验证日期（UTC）：** `2026-12-19`（Windows 阶段 1）· `2026-12-20`（WSL2 实时验证）· `2026-12-21`（Phase D `129/129`）· `2026-12-22`（Phase E `133/133` + v5 `muyusvip` 真机 A/B 与 `142/142`）
+- **验证日期（UTC）：** `2026-12-19`（Windows 阶段 1）· `2026-12-20`（WSL2 实时验证）· `2026-12-21`（Phase D `129/129`）· `2026-12-22`（Phase E `133/133` + v5 `142/142` + `auto-dispatch` `148/148`）
 - **阶段 1 门禁总评：** **PASS**（Windows 实时验证 `100%` 通过 + WSL2 `Ubuntu-24.04` 实时验证 `100%` 通过 + SDK 源码审计 `100%` 通过；`0` 延后项）
 
 ---
@@ -239,3 +239,23 @@ $env:DEEPSEEK_API_KEY = "sk-poison-must-not-leak"
   5. `agent: 'dsh'` 绕过 `auto -> wsl:dsh`（新增显式 `host:dsh` 覆盖）。
   6. `orchestrator/lifecycle.ts:121` 在 `externalAgentsEnabled: false` 时误拦内置 `wsl:dsh`。
 - **v5 隔离与清理：** `C:\Users\TanPowasd\.dsh`（`2026-12-18T12:54:30.0659232Z`，`52`）与 `.agents`（`2026-12-13T06:13:45.5401746Z`，`2`）未变动；WSL `wt`/`wt-repos`/`tmp` 归 `0`，`sessions`/`~/.dsh`/`~/.agents` `ABSENT`，双端 `0` 残留进程。*（注：`C:\Users\TanPowasd\.codex` 于 `14:13:06Z` 因无关宿主机后台活动变动；`v4`/`v5` 零 `codex` 调用。）*
+
+### 6.6 `auto-dispatch` 模块与双端 `148/148` 门禁（`2026-12-22`）
+
+- **双端产物比特级一致（`WIN == WSL2 ext4`）：** `src/index.ts` `129L <= 180L`；`115/115` 后端 `.ts` 文件 `BOM=false`、`CR=0`、`asAny=0`、`rawCtxOn=0`、`procLeak=0`、零环依赖、最大 `646L <= 650L`。
+  - `lib/client.js`：`683,294 B` | `sha256=3d1f9e108e8e7b7be1775778f48d6143016f08e399dede1401f1389d8f3dd21c`
+  - `lib/index.js`：`798,681 B` | `sha256=a0e72f83b2c4b3cdd25e77dc80c8f832af7c02db64702f6b283f4be76aa90979`
+  - `lib/protocol.js`：`40,229 B` | `sha256=4ae1b539481b776186cdf330a2257de0d51cd91131cfd21e7eaec4a711585c3f`
+- **双端串行回归门禁（`9/9` 套件、`148/148` PASS；`0` 云端 Token / `$0.0000` / `¥0.0000`）：**
+  - 套件分布：`unit 52` + `ui-ux 27` + `security-fault 17` + `integration 14` + `prompt-eval 12` + `llmnotbook-compat 12` + `handoff-journeys 8` + `stress 5` + `e2e-web 1`。
+  - **WSL2 ext4（`--no-file-parallelism`）：** **`148/148` PASS，耗时 `29.58s`**（含同步/SHA 校验总阶段 `44.69s`）。
+  - **Windows（`--no-file-parallelism`）：** **`148/148` PASS，耗时 `147.39s`**。
+- **实机 `muyusvip / deepseek-v4.1-flash` 自动调度端到端实证（`externalAgentsEnabled: false`）：**
+
+| 用例 | 场景 / 配置 | 实测结果 | 耗时 | Token（`in` / `cacheRead` / `out`，KV 命中） | 谷价 USD（`¥@7.2` / `¥直`） | 峰价 USD（`¥@7.2` / `¥直`） |
+|---|---|---|---:|---:|---:|---:|
+| **Case 1** | `/swarm auto` 小任务（改 `src/math.mjs` + `test/math.test.mjs`） | 自动降级直走单代理（`swarmStarted: false`），`node --test 7/7 PASS` | `36.93s` (`257 tok/s`) | `89,256` (`17,113` / `68,096` / `4,047`, `79.92%`) | `$0.00520` (`¥0.0374` / `¥0.0347`) | `$0.01040` (`¥0.0749` / `¥0.0693`) |
+| **Case 2 (v2)** | 默认 `autoDispatchMode: 'suggest'`，全新普通非蜂群会话（`state === null`，未输 `/handoff`） | **`0.27s`** 非阻塞弹出 Choice Card（`评分 80`，`一键启动 Swarm（推荐 3 工蜂）` / `继续单代理` / `本次会话不再提示`），`hasFakeActivePill: false`，点 `继续单代理` 即时清卡，`EnvDrawer` 热写实证，`0` console/page 错误 | `23.19s` (`2.61s` 就绪，`0.27s` 弹卡) | `0`（清卡后即停） | `$0.0000` (`¥0.0000`) | `$0.0000` (`¥0.0000`) |
+| **Case 1+2 小计** | Wave 4A + 4A-2 实机冒烟累计 | `100%` PASS | — | **`153,724`** | `$0.01006` (`¥0.0725` / `¥0.0671`) | `$0.02013` (`¥0.1449` / `¥0.1342`) |
+
+- **隔离与清理：** Windows 全局 `.dsh`（`2026-12-18T12:54:30.0659232Z`，`52`）与 `.agents`（`2026-12-13T06:13:45.5401746Z`，`2`）未受影响；WSL `~/.dsh`、`~/.agents`、`sessions` 为 `ABSENT`，`wt`/`wt-repos`/`tmp` 归 `0`；双端 `0` 残留进程。

@@ -14,6 +14,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import type {
   AgentRuntimeInfo,
+  AutoDispatchConfigSummary,
+  AutoDispatchMode,
   CcSwitchImportResult,
   CircuitBreakerState,
   EnvironmentStatusReply,
@@ -34,7 +36,13 @@ export type EnvDrawerTab = 'routing' | 'agents' | 'runtime'
 const DRAWER_TAB_ORDER: readonly EnvDrawerTab[] = ['routing', 'agents', 'runtime']
 
 export type EnvDrawerRpcRequest = <
-  M extends 'getEnvironment' | 'applyRoutingPreset' | 'probeRoutes' | 'importCcSwitch' | 'probeAgents',
+  M extends
+    | 'getEnvironment'
+    | 'applyRoutingPreset'
+    | 'probeRoutes'
+    | 'importCcSwitch'
+    | 'probeAgents'
+    | 'setAutoDispatchMode',
 >(
   method: M,
   params: SwarmRpcPayloads[M],
@@ -92,6 +100,26 @@ const CIRCUIT_LABEL: Readonly<Record<CircuitBreakerState, string>> = {
   closed: '正常',
   half_open: '半开探活',
   open: '已熔断',
+}
+
+const AUTO_DISPATCH_MODES: readonly { readonly id: AutoDispatchMode; readonly label: string }[] = [
+  { id: 'off', label: '关闭' },
+  { id: 'suggest', label: '智能建议' },
+  { id: 'auto', label: '全自动' },
+]
+
+const AUTO_DISPATCH_MODE_LABEL: Readonly<Record<AutoDispatchMode, string>> = {
+  off: '关闭',
+  suggest: '智能建议',
+  auto: '全自动',
+}
+
+const DEFAULT_AUTO_DISPATCH_SUMMARY: AutoDispatchConfigSummary = {
+  mode: 'suggest',
+  threshold: 60,
+  escalationEnabled: true,
+  escalationContextTokens: 60_000,
+  escalationTestFailures: 2,
 }
 
 function formatUsd(amount: number): string {
@@ -350,6 +378,45 @@ export function EnvDrawer({
     }
   }
 
+  const handleSetAutoDispatch = async (nextMode: AutoDispatchMode, nextEscalationEnabled: boolean) => {
+    const current = env?.autoDispatch ?? DEFAULT_AUTO_DISPATCH_SUMMARY
+    const ac = new AbortController()
+    setBusyAction('auto-dispatch')
+    setError('')
+    setNotice('')
+    try {
+      const reply = await request(
+        'setAutoDispatchMode',
+        {
+          sessionId: sessionId || undefined,
+          mode: nextMode,
+          threshold: current.threshold,
+          escalationEnabled: nextEscalationEnabled,
+          escalationContextTokens: current.escalationContextTokens,
+          escalationTestFailures: current.escalationTestFailures,
+          persist: true,
+        },
+        ac.signal,
+      )
+      if (!mountedRef.current) return
+      if (reply.ok) {
+        setEnv((prev) => (prev ? { ...prev, autoDispatch: reply.autoDispatch } : prev))
+        const escText = reply.autoDispatch.escalationEnabled ? '动态升级已开启' : '动态升级已关闭'
+        setNotice(
+          `自动调度已切换为「${AUTO_DISPATCH_MODE_LABEL[reply.autoDispatch.mode]}」· ${escText}`
+          + `${reply.persisted ? '（已热写入配置）' : '（当前会话生效）'}`
+          + `${reply.warning ? ` · ${reply.warning}` : ''}`,
+        )
+      } else {
+        setError(reply.warning || '更新自动调度设置失败。')
+      }
+    } catch (err) {
+      if (mountedRef.current) setError(err instanceof Error ? err.message : '更新自动调度设置失败。')
+    } finally {
+      if (mountedRef.current) setBusyAction(null)
+    }
+  }
+
   const presets: readonly RoutingPreset[] = env?.routingPresets && env.routingPresets.length > 0
     ? env.routingPresets
     : FALLBACK_ROUTING_PRESETS
@@ -367,6 +434,13 @@ export function EnvDrawer({
   const wsl: WslEnvironmentStatus | undefined = env?.wsl
   const systemLoad: SystemLoadSnapshot | null = liveTelemetry?.systemLoad ?? env?.systemLoad ?? null
   const defaultRuntime = env ? resolveDefaultRuntimeSummary(env) : null
+  const autoDispatch: AutoDispatchConfigSummary = env?.autoDispatch ?? DEFAULT_AUTO_DISPATCH_SUMMARY
+  const escalationCtxK = Math.max(1, Math.round(autoDispatch.escalationContextTokens / 1000))
+  const autoDispatchSummaryLine = autoDispatch.mode === 'off'
+    ? '已关闭自动建议 · 本地零 Token < 5ms'
+    : autoDispatch.mode === 'auto'
+      ? `评分 ≥ ${Math.max(autoDispatch.threshold + 10, 70)} 自动拉起 · 本地零 Token < 5ms`
+      : `评分 ≥ ${autoDispatch.threshold} 触发 · 本地零 Token < 5ms`
 
   return (
     <div
@@ -657,6 +731,53 @@ export function EnvDrawer({
                     <span className="sw-drawer-row-sub">{defaultRuntime.hint}</span>
                   </div>
                 )}
+              </div>
+
+              <div className="sw-drawer-card sw-drawer-card-autodispatch">
+                <div className="sw-drawer-card-head">
+                  <strong>自动调度</strong>
+                  <span
+                    className={
+                      autoDispatch.mode === 'auto'
+                        ? 'sw-pill sw-pill-ok'
+                        : autoDispatch.mode === 'suggest'
+                          ? 'sw-pill sw-pill-warn'
+                          : 'sw-pill'
+                    }
+                  >
+                    {AUTO_DISPATCH_MODE_LABEL[autoDispatch.mode]}
+                  </span>
+                </div>
+                <div className="sw-seg-pills" role="group" aria-label="自动调度模式">
+                  {AUTO_DISPATCH_MODES.map((opt) => {
+                    const isActive = autoDispatch.mode === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`sw-seg-pill${isActive ? ' sw-seg-pill-active' : ''}`}
+                        aria-pressed={isActive}
+                        disabled={loading || busyAction !== null}
+                        onClick={() => void handleSetAutoDispatch(opt.id, autoDispatch.escalationEnabled)}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+                <label className="sw-drawer-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={autoDispatch.escalationEnabled}
+                    disabled={loading || busyAction !== null}
+                    onChange={(e) => void handleSetAutoDispatch(autoDispatch.mode, e.target.checked)}
+                  />
+                  <span className="sw-drawer-toggle-label">运行中动态升级</span>
+                  <span className="sw-drawer-row-sub">
+                    （&gt;{escalationCtxK}k tok 或测试连挂 ≥{autoDispatch.escalationTestFailures} 次自动提示切 Swarm）
+                  </span>
+                </label>
+                <span className="sw-drawer-row-sub">{autoDispatchSummaryLine}</span>
               </div>
 
               <div className="sw-drawer-card">

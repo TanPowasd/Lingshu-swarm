@@ -17,6 +17,7 @@ import {
   type Disposer,
   type ScopeId,
 } from '../kernel/index.js'
+import type { AutoDispatchService } from '../modules/auto-dispatch/index.js'
 import type { HumanLoopService } from '../modules/human-loop/index.js'
 import type { SwarmSessionManager } from '../modules/orchestrator/index.js'
 import type { SystemLoadMonitor } from '../modules/proc/index.js'
@@ -69,6 +70,7 @@ export interface SwarmActionDeps {
   readonly telemetry: LiveTelemetryHub
   readonly loadMonitor: SystemLoadMonitor
   readonly humanLoop: HumanLoopService
+  readonly autoDispatch: AutoDispatchService
   readonly envProbes: EnvironmentProbeCache
   readonly lifecycle: ActionLifecycleController
   readonly resolveSession: (sessionId: string) => ResolvedSessionRef

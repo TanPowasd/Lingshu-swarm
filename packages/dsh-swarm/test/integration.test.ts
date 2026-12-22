@@ -2180,4 +2180,104 @@ describe('dsh-swarm in-process Cordis integration suite', () => {
       }
     })
   }, 25_000)
+
+  it('14. auto-dispatch RPCs (evaluateAutoDispatch + setAutoDispatchMode), /swarm auto single-agent downgrade vs multi-module launch, and /handoff --force', async () => {
+    await withTempWorkspace('dsh-swarm-int-autodispatch-', async ({ workspaceDir, sessionsDir, storageDir }) => {
+      const seenTexts: string[] = []
+      const h = await bootRealHarness({
+        sessionsDir,
+        storageDir,
+        withSwarm: true,
+        withWebRpc: true,
+        responder: async (req) => {
+          seenTexts.push(flattenMessagesText(req.messages))
+          return { kind: 'text', text: '收到并处理。' }
+        },
+      })
+
+      try {
+        const root = await h.createRootAgent('root-auto-14', workspaceDir)
+
+        // 1. evaluateAutoDispatch scores trivial prompt low vs complex 4-module task high
+        const evalLow = await h.callRpc('evaluateAutoDispatch', {
+          prompt: '解释一下 README.md 是做什么的',
+          cwd: workspaceDir,
+        })
+        expect(evalLow.ok).toBe(true)
+        if (evalLow.ok) {
+          const val = evalLow.value as { ok: boolean; mode: string; decision: { score: number; verdict: string; shouldUseSwarm: boolean } }
+          expect(val.ok).toBe(true)
+          expect(val.mode).toBe('suggest')
+          expect(val.decision.verdict).toBe('single')
+          expect(val.decision.shouldUseSwarm).toBe(false)
+          expect(val.decision.score).toBeLessThan(35)
+        }
+
+        const evalHigh = await h.callRpc('evaluateAutoDispatch', {
+          prompt: '并行实现 4 个独立模块：1. src/lexer.mjs 2. src/parser.mjs 3. src/evaluator.mjs 4. src/formatter.mjs，并做安全审计与回归测试',
+          cwd: workspaceDir,
+        })
+        expect(evalHigh.ok).toBe(true)
+        if (evalHigh.ok) {
+          const val = evalHigh.value as { ok: boolean; mode: string; decision: { score: number; verdict: string; shouldUseSwarm: boolean; recommendedWorkers: number } }
+          expect(val.ok).toBe(true)
+          expect(val.decision.score).toBeGreaterThanOrEqual(70)
+          expect(val.decision.shouldUseSwarm).toBe(true)
+          expect(val.decision.recommendedWorkers).toBeGreaterThanOrEqual(2)
+        }
+
+        // 2. setAutoDispatchMode updates runtime config & reflects in getEnvironment
+        const setAuto = await h.callRpc('setAutoDispatchMode', {
+          mode: 'auto',
+          threshold: 60,
+          escalationEnabled: true,
+          persist: false,
+        })
+        expect(setAuto.ok).toBe(true)
+        if (setAuto.ok) {
+          const val = setAuto.value as { ok: boolean; autoDispatch: { mode: string; threshold: number; escalationEnabled: boolean } }
+          expect(val.ok).toBe(true)
+          expect(val.autoDispatch.mode).toBe('auto')
+          expect(val.autoDispatch.threshold).toBe(60)
+          expect(val.autoDispatch.escalationEnabled).toBe(true)
+        }
+        const envRes = await h.callRpc('getEnvironment', { sessionId: root.agent.id })
+        expect(envRes.ok).toBe(true)
+        if (envRes.ok) {
+          const val = envRes.value as { autoDispatch?: { mode: string; threshold: number; escalationEnabled: boolean } }
+          expect(val.autoDispatch?.mode).toBe('auto')
+          expect(val.autoDispatch?.threshold).toBe(60)
+        }
+
+        // 3. /swarm auto trivial task downgrades straight to single-agent (no active swarm created)
+        const trivialOut = await h.runCommand(root.agent, '/swarm auto 解释一下 README.md 是做什么的')
+        await root.agent.whenIdle()
+        expect(trivialOut.kind).toBe('success')
+        expect(h.getSwarmState(root.agent)).toBeNull()
+        expect(JSON.stringify(trivialOut)).toMatch(/单代理|省/)
+        expect(seenTexts.some(t => t.includes('README.md'))).toBe(true)
+
+        // 4. /swarm auto complex multi-module task auto-launches swarm
+        await h.runCommand(
+          root.agent,
+          '/swarm auto 并行实现 4 个独立模块：1. src/lexer.mjs 2. src/parser.mjs 3. src/evaluator.mjs 4. src/formatter.mjs，并做安全审计与回归测试',
+        )
+        await waitForCondition(() => h.getSwarmState(root.agent)?.status === 'active')
+        expect(h.getSwarmState(root.agent)?.status).toBe('active')
+        await h.runCommand(root.agent, '/handoff cancel')
+        await waitForCondition(() => h.getSwarmState(root.agent)?.status === 'cancelled')
+
+        // 5. /handoff --force launches swarm even on a tiny task while mode === 'auto'
+        await h.runCommand(root.agent, '/handoff --force 修复一个拼写错误')
+        await waitForCondition(() => h.getSwarmState(root.agent)?.status === 'active')
+        expect(h.getSwarmState(root.agent)?.status).toBe('active')
+        await h.runCommand(root.agent, '/handoff cancel')
+        await root.agent.whenIdle()
+
+        await root.dispose()
+      } finally {
+        await h.dispose()
+      }
+    })
+  }, 25_000)
 })

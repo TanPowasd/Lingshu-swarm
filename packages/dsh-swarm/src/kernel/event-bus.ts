@@ -8,6 +8,9 @@
  */
 
 import type {
+  AutoDispatchDecision,
+  AutoDispatchMode,
+  AutoEscalationSignal,
   AwaitingHumanState,
   BoardRecord,
   HandoffMode,
@@ -59,6 +62,8 @@ export interface SwarmEventMap {
   'router:health': { readonly routeKey: string; readonly snapshot: RouteHealthSnapshot; readonly ts: number }
   'router:preset': { readonly presetId: string; readonly sessionId?: string; readonly ts: number }
   'sysload:sampled': { readonly snapshot: SystemLoadSnapshot; readonly ts: number }
+  'autoDispatch:evaluated': { readonly sessionId?: string; readonly mode: AutoDispatchMode; readonly decision: AutoDispatchDecision; readonly source: 'chat' | 'handoff' | 'rpc'; readonly ts: number }
+  'autoDispatch:escalation': { readonly sessionId: string; readonly signal: AutoEscalationSignal; readonly ts: number }
   'scope:disposed': { readonly scope: ScopeId; readonly ts: number }
 }
 

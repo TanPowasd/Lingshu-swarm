@@ -1993,4 +1993,97 @@ describe('5. Phase C Flagship UI: SSE Multiplexing, Telemetry, Launchpad, Approv
     expect(hiveCss).toContain('.sw-hive-step-pill-verify')
     expect(hiveCss).toContain('color-mix(in srgb, var(--sw-telemetry) 15%, var(--sw-bg-card))')
   })
+
+  it('5.10 verifies EnvDrawer auto-dispatch control card (3-mode pills, escalation toggle & setAutoDispatchMode contract)', () => {
+    const noopEnvReq = vi.fn() as unknown as Parameters<typeof EnvDrawer>[0]['request']
+    const runtimeHtml = renderToStaticMarkup(
+      <EnvDrawer open sessionId="s-ad" request={noopEnvReq} defaultTab="runtime" onClose={() => {}} />,
+    )
+    expect(runtimeHtml).toContain('sw-drawer-card-autodispatch')
+    expect(runtimeHtml).toContain('自动调度')
+    expect(runtimeHtml).toContain('sw-seg-pills')
+    expect(runtimeHtml).toContain('关闭')
+    expect(runtimeHtml).toContain('智能建议')
+    expect(runtimeHtml).toContain('全自动')
+    expect(runtimeHtml).toContain('aria-pressed="true"')
+    expect(runtimeHtml).toContain('运行中动态升级')
+    expect(runtimeHtml).toContain('本地零 Token &lt; 5ms')
+
+    const envDrawerSrc = readFileSync(resolve(PKG_ROOT, 'src/ui/EnvDrawer.tsx'), 'utf8')
+    expect(envDrawerSrc).toContain("'setAutoDispatchMode'")
+    expect(envDrawerSrc).toContain('AUTO_DISPATCH_MODES')
+    expect(envDrawerSrc).not.toMatch(/from\s+['"]zod['"]/)
+
+    const styleCss = readFileSync(resolve(PKG_ROOT, 'src/style.css'), 'utf8')
+    expect(styleCss).toContain('.sw-drawer-card-autodispatch')
+    expect(styleCss).toContain('.sw-seg-pill-active')
+    expect(styleCss).toContain('.sw-drawer-toggle-row')
+    expect(styleCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+  })
+
+  it('5.11 renders non-swarm Choice Card (state === null + autodisp-*) across Activity Island, SwarmDock & idle SwarmPanel without fake active pills', () => {
+    const autodispQuestion = {
+      id: 'autodisp-1766000000000',
+      sessionId: 's-solo-ad',
+      title: '检测到适合 Swarm 并行协作的任务（评分 85）',
+      prompt: '含显式并行/多代理/异构协作信号（+45）',
+      options: [
+        { id: 'start', label: '一键启动 Swarm（推荐 4 工蜂）', recommended: true },
+        { id: 'single', label: '继续单代理' },
+        { id: 'dismiss', label: '本次会话不再提示' },
+      ],
+      multiSelect: false,
+      allowFreeText: false,
+      createdAt: 1_766_000_000_000,
+    }
+    const soloTelemetry = makeTelemetryFrame('s-solo-ad', {
+      handoffId: undefined,
+      workers: {},
+      pendingQuestion: autodispQuestion,
+    })
+
+    // 1) Activity Island projects orange `attention` when pendingQuestion is present, empty otherwise
+    expect(projectSwarmActivityItems(null, () => {}, null, null)).toEqual([])
+    const attnItems = projectSwarmActivityItems(null, () => {}, null, autodispQuestion)
+    expect(attnItems.length).toBeGreaterThanOrEqual(1)
+    expect(attnItems[0].status).toBe('attention')
+    expect(attnItems[0].text).toContain('待拍板')
+
+    // 2) SwarmDock renders non-blocking Choice Card on state === null (no fake active swarm status pills)
+    const noopReq = vi.fn() as unknown as NonNullable<Parameters<typeof SwarmDock>[0]['request']>
+    const emptyDockHtml = renderToStaticMarkup(
+      <SwarmDock sessionId="s-solo-ad" state={null} telemetry={null} request={noopReq} openTab={() => {}} />,
+    )
+    expect(emptyDockHtml).toBe('')
+
+    const soloDockHtml = renderToStaticMarkup(
+      <SwarmDock sessionId="s-solo-ad" state={null} telemetry={soloTelemetry} request={noopReq} openTab={() => {}} />,
+    )
+    expect(soloDockHtml).toContain('一键启动 Swarm（推荐 4 工蜂）')
+    expect(soloDockHtml).toContain('继续单代理')
+    expect(soloDockHtml).toContain('本次会话不再提示')
+    expect(soloDockHtml).not.toContain('协作中')
+    expect(soloDockHtml).not.toContain('已暂停')
+
+    // 3) SwarmPanel idle state mounts TriageInbox when pendingQuestion != null, zero noise when null
+    const emptyHarness = makeMockBridges('s-solo-ad', null)
+    const idleCleanHtml = renderToStaticMarkup(
+      <SwarmPanel sessionId="s-solo-ad" bridges={emptyHarness.bridges} />,
+    )
+    expect(idleCleanHtml).not.toContain('sw-idle-triage')
+
+    const bridgesWithSoloTel: ClientBridges = {
+      ...emptyHarness.bridges,
+      subscribeTelemetry: () => () => {},
+      getTelemetrySnapshot: () => soloTelemetry,
+    }
+    const idleCardHtml = renderToStaticMarkup(
+      <SwarmPanel sessionId="s-solo-ad" bridges={bridgesWithSoloTel} />,
+    )
+    expect(idleCardHtml).toContain('sw-idle-triage')
+    expect(idleCardHtml).toContain('sw-choice-card')
+    expect(idleCardHtml).toContain('一键启动 Swarm（推荐 4 工蜂）')
+    expect(idleCardHtml).toContain('继续单代理')
+    expect(idleCardHtml).toContain('本次会话不再提示')
+  })
 })

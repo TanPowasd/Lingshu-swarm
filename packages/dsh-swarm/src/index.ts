@@ -19,6 +19,7 @@ import {
   type VolatileConfig,
 } from './adapter/index.js'
 import { SwarmKernel } from './kernel/index.js'
+import { createAutoDispatchModule } from './modules/auto-dispatch/index.js'
 import { createHumanLoopModule } from './modules/human-loop/index.js'
 import {
   ORCHESTRATOR_TOKEN,
@@ -39,6 +40,7 @@ export * from './protocol.js'
 export * from './modules/store-board/index.js'
 export * from './modules/telemetry-sse/index.js'
 export * from './modules/human-loop/index.js'
+export * from './modules/auto-dispatch/index.js'
 export * from './modules/shadow-verify/index.js'
 export * from './modules/router/index.js'
 export * from './modules/prompt/index.js'
@@ -113,6 +115,7 @@ export async function apply(ctx: Context, rawConfig: Partial<Config> | Partial<V
     .use(createTelemetrySseModule())
     .use(createShadowVerifyModule())
     .use(createHumanLoopModule())
+    .use(createAutoDispatchModule())
     .use(createOrchestratorModule({ hooks: workerHooksBridge }))
     .use(createApiAdaptersModule({ bindWorkerHooks: (h) => { liveWorkerHooks = h } }))
 

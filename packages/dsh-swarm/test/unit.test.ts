@@ -96,6 +96,16 @@ import {
 import { verifyAndLand, verifyAndLandBatch, cleanupShadowTree } from '../src/shadow.js'
 import { EnvironmentProbeCache, computeEffectiveDefaultEnv, isDefaultWslAllowedByHost } from '../src/adapter/env-probes.js'
 import { registerSwarmTools, type SwarmToolsDeps } from '../src/adapter/tool-adapter.js'
+import { parseHandoffInput } from '../src/adapter/command-adapter.js'
+import {
+  AUTO_DISPATCH_TOKEN,
+  AutoEscalationMonitor,
+  createAutoDispatchModule,
+  evaluateTaskForSwarm,
+} from '../src/modules/auto-dispatch/index.js'
+import { STORE_TOKEN } from '../src/modules/store-board/index.js'
+import { HUMAN_LOOP_TOKEN } from '../src/modules/human-loop/index.js'
+import { TELEMETRY_TOKEN } from '../src/modules/telemetry-sse/index.js'
 import { spawnWorkerImpl, type LifecycleCallbacks } from '../src/modules/orchestrator/lifecycle.js'
 import type { OrchestratorContext } from '../src/modules/orchestrator/types.js'
 import type { ExternalCliWorkerRunner } from '../src/modules/runners/index.js'
@@ -1418,8 +1428,8 @@ describe('protocol: LLM Tool Schema Budget Gate (permanent anti-regression lock)
     expect(coordProps).toContain('agent')
     expect(workerProps).toContain('agent')
 
-    // All 27 human Web UI RPC methods stay intact (19 Phase C + 8 Phase D)
-    expect(SWARM_RPC_METHODS).toHaveLength(27)
+    // All 29 human Web UI RPC methods stay intact (19 Phase C + 8 Phase D + 2 auto-dispatch)
+    expect(SWARM_RPC_METHODS).toHaveLength(29)
     expect(SWARM_RPC_METHODS).toContain('rollbackLand')
     expect(SWARM_RPC_METHODS).toContain('landMember')
     expect(SWARM_RPC_METHODS).toContain('killMember')
@@ -1432,6 +1442,8 @@ describe('protocol: LLM Tool Schema Budget Gate (permanent anti-regression lock)
       'relayToWorker',
       'answerQuestion',
       'probeAgents',
+      'evaluateAutoDispatch',
+      'setAutoDispatchMode',
     ] as const) {
       expect(SWARM_RPC_METHODS).toContain(dRpc)
     }
@@ -2373,5 +2385,243 @@ describe('Default-WSL2 A1-Plus: 5-gate host routing, command compat, zero-secret
       workspacePath: '/tmp/wt-claude',
       agent: 'claude',
     }, cbs)).rejects.toThrow(/externalAgentsEnabled:\s*false/i)
+  })
+})
+
+describe('Auto-Dispatch: zero-token scorer, escalation monitor, SwarmKernel pluggability & command parsing', () => {
+  it('calibrates evaluateTaskForSwarm across 12 bilingual scenarios under 10ms with zero cloud tokens', () => {
+    const t0 = performance.now()
+    const baseCfg = { autoDispatchMode: 'suggest' as const, autoDispatchThreshold: 60 }
+
+    // 1–6: Single-agent / hard-veto cases (< 30, verdict === 'single')
+    const singleCases = [
+      '解释一下 SwarmKernel 的拓扑启动顺序是什么？',
+      'What is the difference between tree and inherit workspace modes?',
+      '查看当前任务进度',
+      '修改 README.md 里一个拼写错误',
+      '不要开蜂群，请直接帮我并行重构 lexer/parser/evaluator/formatter',
+      'no swarm: fix all 4 modules in parallel with security audit',
+    ]
+    for (const prompt of singleCases) {
+      const dec = evaluateTaskForSwarm({ prompt, config: baseCfg })
+      expect(dec.verdict, `expected single for: ${prompt}`).toBe('single')
+      expect(dec.shouldUseSwarm).toBe(false)
+      expect(dec.score, `expected <30 for: ${prompt}`).toBeLessThan(30)
+    }
+
+    // 7–10: High-complexity multi-module / parallel / audit cases (>= 70)
+    const swarmCases = [
+      '并行实现四模块 Query DSL：1. src/lexer.mjs 2. src/parser.mjs 3. src/evaluator.mjs 4. src/formatter.mjs，并做安全审计和独立验收',
+      '执行安全审计并修复 6 个漏洞（竞态、原型污染、路径穿越），多模块隔离工作树并行修复并跑回归压测',
+      'Run parallel multi-agent refactor using claude + codex with independent verifier across backend api, frontend ui, tests, and docs',
+      '前后端全栈重构：拆成 3 个并行切片\n1. 修改 src/api.ts 接口与数据库协议\n2. 更新 src/ui.tsx 页面组件和样式\n3. 补充单测回归与 README.md 文档',
+    ]
+    for (const prompt of swarmCases) {
+      const suggest = evaluateTaskForSwarm({ prompt, config: baseCfg })
+      expect(suggest.score, `expected >=70 for: ${prompt}`).toBeGreaterThanOrEqual(70)
+      expect(suggest.verdict).toBe('suggest_swarm')
+      expect(suggest.shouldUseSwarm).toBe(true)
+      expect(suggest.reasons.length).toBeGreaterThan(0)
+      expect(suggest.recommendedWorkers).toBeGreaterThanOrEqual(2)
+      expect(suggest.recommendedWorkers).toBeLessThanOrEqual(4)
+
+      const auto = evaluateTaskForSwarm({ prompt, config: { autoDispatchMode: 'auto', autoDispatchThreshold: 60 } })
+      expect(auto.verdict).toBe('auto_swarm')
+    }
+
+    // 11: --force overrides even an explicit refusal / tiny prompt
+    const forced = evaluateTaskForSwarm({ prompt: '改个注释', force: true, config: { autoDispatchMode: 'off', autoDispatchThreshold: 60 } })
+    expect(forced.verdict).toBe('auto_swarm')
+    expect(forced.shouldUseSwarm).toBe(true)
+    expect(forced.forced).toBe(true)
+
+    // 12: auto mode downgrades tiny /handoff tasks to single-agent to save tokens
+    const downgraded = evaluateTaskForSwarm({
+      prompt: '修复 src/fmt.mjs 中的一个小数位格式化小问题',
+      fromHandoff: true,
+      config: { autoDispatchMode: 'auto', autoDispatchThreshold: 60 },
+    })
+    expect(downgraded.verdict).toBe('single')
+    expect(downgraded.downgradedFromHandoff).toBe(true)
+
+    const elapsedMs = performance.now() - t0
+    expect(elapsedMs).toBeLessThan(20)
+  })
+
+  it('triggers AutoEscalationMonitor on context bloat & test oscillation with pass-reset, cooldown, and side/swarm filtering', () => {
+    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const fakeCtx = {
+      on(ev: string, fn: (...args: unknown[]) => unknown) {
+        const list = handlers.get(ev) ?? []
+        list.push(fn)
+        handlers.set(ev, list)
+        return () => {
+          const cur = handlers.get(ev) ?? []
+          const idx = cur.indexOf(fn)
+          if (idx >= 0) cur.splice(idx, 1)
+        }
+      },
+    } as unknown as Context
+
+    const gw = new DshHookGateway(fakeCtx)
+    const signals: Array<{ trigger: string; sessionId: string }> = []
+    let nowMs = 1_766_000_000_000
+    const activeSwarms = new Set<string>()
+    const monitor = new AutoEscalationMonitor({
+      hooks: gw,
+      scope: 'session:root-esc' as never,
+      getConfig: () => ({
+        mode: 'suggest',
+        threshold: 60,
+        escalationEnabled: true,
+        escalationContextTokens: 60_000,
+        escalationTestFailures: 2,
+      }),
+      isSwarmActive: sid => activeSwarms.has(sid),
+      onSignal: sig => { signals.push({ trigger: sig.trigger, sessionId: sig.sessionId }) },
+      now: () => nowMs,
+    })
+
+    const emitSession = (sessionId: string, origin: string | undefined, inputTokens: number, cacheReadTokens = 0) => {
+      for (const fn of handlers.get('session/event') ?? []) {
+        fn({ id: sessionId, header: { origin } }, { type: 'assistant/message', data: { usage: { inputTokens, cacheReadTokens } } })
+      }
+    }
+    const emitTool = (agentId: string, origin: string | undefined, command: string, isError: boolean) => {
+      for (const fn of handlers.get('tools/result') ?? []) {
+        fn({ agent: { id: agentId, session: { header: { origin } } }, name: 'bash', arguments: { command } }, { isError })
+      }
+    }
+
+    // Filtered out: side worker & active swarm session
+    emitSession('side-1', 'side', 90_000)
+    activeSwarms.add('swarm-1')
+    emitSession('swarm-1', undefined, 90_000)
+    expect(signals).toHaveLength(0)
+
+    // Root solo session hits >= 60k context -> triggers once; repeated hit inside cooldown suppressed
+    emitSession('solo-1', undefined, 10_000, 52_000)
+    emitSession('solo-1', undefined, 15_000, 55_000)
+    expect(signals).toEqual([{ trigger: 'context_bloat', sessionId: 'solo-1' }])
+
+    // After 16 min cooldown expires -> allowed to fire again
+    nowMs += 16 * 60_000
+    emitSession('solo-1', undefined, 20_000, 50_000)
+    expect(signals).toHaveLength(2)
+
+    // Test oscillation: fail -> pass (resets count!) -> fail (1) -> fail (2 => triggers!) -> fail (cooldown suppresses)
+    emitTool('solo-2', undefined, 'vitest run test/unit.test.ts', true)
+    emitTool('solo-2', undefined, 'vitest run test/unit.test.ts', false)
+    emitTool('solo-2', undefined, 'vitest run test/unit.test.ts', true)
+    expect(signals).toHaveLength(2)
+    emitTool('solo-2', undefined, 'vitest run test/unit.test.ts', true)
+    emitTool('solo-2', undefined, 'vitest run test/unit.test.ts', true)
+    expect(signals.at(-1)).toEqual({ trigger: 'test_oscillation', sessionId: 'solo-2' })
+    expect(signals).toHaveLength(3)
+
+    monitor.dispose()
+    gw.dispose()
+  })
+
+  it('plugs createAutoDispatchModule into SwarmKernel, shows non-blocking Choice Card without overwriting, handles start/dismiss, and parses --force/auto', async () => {
+    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const fakeCtx = {
+      on(ev: string, fn: (...args: unknown[]) => unknown) {
+        const list = handlers.get(ev) ?? []
+        list.push(fn)
+        handlers.set(ev, list)
+        return () => {
+          const cur = handlers.get(ev) ?? []
+          const idx = cur.indexOf(fn)
+          if (idx >= 0) cur.splice(idx, 1)
+        }
+      },
+    } as unknown as Context
+
+    const pendingBySession = new Map<string, {
+      question: { id: string; title: string; options: ReadonlyArray<{ id: string; label: string }> }
+      resolve: (ans: { selectedOptionIds?: string[]; answer?: string } | null) => void
+    }>()
+    const fakeTelemetry = {
+      getPendingQuestion: (sid: string) => pendingBySession.get(sid)?.question ?? null,
+      setPendingQuestion: (sid: string, q: { id: string; title: string; options: ReadonlyArray<{ id: string; label: string }> }) => {
+        let resolveFn!: (ans: { selectedOptionIds?: string[]; answer?: string } | null) => void
+        const promise = new Promise<{ selectedOptionIds?: string[]; answer?: string } | null>((res) => { resolveFn = res })
+        pendingBySession.set(sid, { question: q, resolve: resolveFn })
+        return { promise }
+      },
+    }
+
+    const kernel = new SwarmKernel({ ctx: fakeCtx, getConfig: () => ({ ...DEFAULT_SWARM_CONFIG }) })
+    kernel
+      .use({ id: 'store-board', setup(kctx) { kctx.provide(STORE_TOKEN, { isReady: () => true, getState: () => null } as unknown as SwarmStore) } })
+      .use({ id: 'human-loop', setup(kctx) { kctx.provide(HUMAN_LOOP_TOKEN, {} as never) } })
+      .use({ id: 'telemetry-sse', setup(kctx) { kctx.provide(TELEMETRY_TOKEN, fakeTelemetry as never) } })
+      .use(createAutoDispatchModule())
+
+    await kernel.boot()
+    const autoSvc = kernel.require(AUTO_DISPATCH_TOKEN)
+    const started: string[] = []
+    autoSvc.bindStarter((_agent, obj) => { started.push(obj) })
+
+    const fakeAgent = {
+      id: 'coord-ad',
+      session: { header: { origin: undefined, cwd: tmpdir() } },
+      model: { current: () => ({ provider: 'muyusvip', model: 'deepseek-v4.1-flash' }) },
+    }
+    const complexPrompt = '并行重构 4 个模块 src/a.ts src/b.ts src/c.ts src/d.ts，做安全审计与独立验收'
+
+    const fireUserMsg = (text: string) => {
+      for (const fn of handlers.get('agent/inbox/claimed') ?? []) {
+        fn({ agent: fakeAgent, message: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+      }
+    }
+
+    // 1) Does NOT overwrite an existing pendingQuestion
+    pendingBySession.set('coord-ad', {
+      question: { id: 'existing-q', title: 'existing', options: [] },
+      resolve: () => {},
+    })
+    fireUserMsg(complexPrompt)
+    expect(pendingBySession.get('coord-ad')?.question.id).toBe('existing-q')
+    pendingBySession.clear()
+
+    // 2) Mounts Choice Card -> selecting 'start' invokes starter (and prevents duplicate re-entry)
+    fireUserMsg(complexPrompt)
+    const card1 = pendingBySession.get('coord-ad')
+    expect(card1).toBeDefined()
+    expect(card1!.question.options.map(o => o.id)).toEqual(['start', 'single', 'dismiss'])
+    card1!.resolve({ selectedOptionIds: ['start'] })
+    await new Promise<void>(r => setTimeout(r, 0))
+    expect(started).toEqual([complexPrompt])
+
+    // 3) Selecting 'dismiss' suppresses subsequent suggestions in that session
+    const dismissAgent = { ...fakeAgent, id: 'coord-dismiss' }
+    const fireDismissMsg = (text: string) => {
+      for (const fn of handlers.get('agent/inbox/claimed') ?? []) {
+        fn({ agent: dismissAgent, message: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+      }
+    }
+    fireDismissMsg(complexPrompt)
+    const dismissCard = pendingBySession.get('coord-dismiss')
+    expect(dismissCard).toBeDefined()
+    dismissCard!.resolve({ selectedOptionIds: ['dismiss'] })
+    await new Promise<void>(r => setTimeout(r, 0))
+    pendingBySession.clear()
+    fireDismissMsg(complexPrompt)
+    expect(pendingBySession.has('coord-dismiss')).toBe(false)
+
+    // 4) parseHandoffInput supports --force and `auto <task>`
+    const parsedForce = parseHandoffInput('--force --team 并行重构模块')
+    expect(parsedForce.subcommand).toBe('start')
+    expect(parsedForce.force).toBe(true)
+    expect(parsedForce.mode).toBe('teamwork')
+    expect(parsedForce.argument).toBe('并行重构模块')
+
+    const parsedAuto = parseHandoffInput('auto 修复一个拼写错误')
+    expect(parsedAuto.subcommand).toBe('auto')
+    expect(parsedAuto.argument).toBe('修复一个拼写错误')
+
+    await kernel.dispose()
   })
 })

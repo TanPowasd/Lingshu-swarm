@@ -18,6 +18,7 @@ import {
   agentEnvSchema,
   awaitingHumanSchema,
   externalAgentKindSchema,
+  handoffModeSchema,
   liveWorkerTelemetrySchema,
   shadowVerifyStatusSchema,
   tokenTotalsSchema,
@@ -33,6 +34,65 @@ export type CircuitBreakerState = z.infer<typeof circuitBreakerStateSchema>
 
 export const defaultAgentEnvSchema = z.enum(['auto', 'wsl', 'host'])
 export type DefaultAgentEnv = z.infer<typeof defaultAgentEnvSchema>
+
+// ---------------------------------------------------------------------------
+// Auto-Dispatch & Dynamic Escalation Contracts (Pluggable Microkernel Module)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_AUTO_DISPATCH_THRESHOLD = 60
+export const DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS = 60_000
+export const DEFAULT_AUTO_ESCALATION_TEST_FAILURES = 2
+
+export const autoDispatchModeSchema = z.enum(['off', 'suggest', 'auto'])
+export type AutoDispatchMode = z.infer<typeof autoDispatchModeSchema>
+
+export const autoDispatchVerdictSchema = z.enum(['single', 'suggest_swarm', 'auto_swarm'])
+export type AutoDispatchVerdict = z.infer<typeof autoDispatchVerdictSchema>
+
+/** Zero-token local heuristic evaluation (<5ms) deciding single-agent vs Swarm handoff. */
+export const autoDispatchDecisionSchema = z.object({
+  score: z.number().min(0).max(100),
+  threshold: z.number().min(0).max(100),
+  verdict: autoDispatchVerdictSchema,
+  shouldUseSwarm: z.boolean(),
+  reasons: z.array(z.string()),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z.number().int().min(1).max(16),
+  savingsHint: z.string(),
+  forced: z.boolean().optional(),
+  downgradedFromHandoff: z.boolean().optional(),
+  evaluatedAt: z.number().nonnegative(),
+  elapsedMs: z.number().nonnegative(),
+})
+export type AutoDispatchDecision = z.infer<typeof autoDispatchDecisionSchema>
+
+export const autoEscalationTriggerSchema = z.enum(['context_bloat', 'test_oscillation'])
+export type AutoEscalationTrigger = z.infer<typeof autoEscalationTriggerSchema>
+
+/** Runtime signal emitted when a solo session bloats (>60k tok) or oscillates (>=2 test failures). */
+export const autoEscalationSignalSchema = z.object({
+  sessionId: z.string().min(1),
+  trigger: autoEscalationTriggerSchema,
+  reason: z.string().min(1),
+  contextTokens: z.number().int().nonnegative().optional(),
+  consecutiveTestFailures: z.number().int().nonnegative().optional(),
+  failingCommand: z.string().optional(),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z.number().int().min(1).max(16),
+  suggestedCommand: z.string().min(1),
+  triggeredAt: z.number().nonnegative(),
+})
+export type AutoEscalationSignal = z.infer<typeof autoEscalationSignalSchema>
+
+/** Active Auto-Dispatch & Dynamic Escalation configuration snapshot exposed to Web UI (`EnvDrawer`). */
+export const autoDispatchConfigSummarySchema = z.object({
+  mode: autoDispatchModeSchema,
+  threshold: z.number().int().min(0).max(100),
+  escalationEnabled: z.boolean(),
+  escalationContextTokens: z.number().int().nonnegative(),
+  escalationTestFailures: z.number().int().positive(),
+})
+export type AutoDispatchConfigSummary = z.infer<typeof autoDispatchConfigSummarySchema>
 
 export const systemLoadPressureSchema = z.enum(['normal', 'elevated', 'high', 'critical'])
 export type SystemLoadPressure = z.infer<typeof systemLoadPressureSchema>
@@ -438,9 +498,33 @@ export interface DshSwarmConfig {
   requirePwsh7: boolean
   /** Minimum free host RAM in MiB before adaptive Space Load Monitor throttles concurrency (default `1536`). */
   minFreeMemMb: number
+  /**
+   * Pre-turn local heuristic Auto-Dispatch mode (0 cloud LLM tokens, `<5ms`):
+   * - `'off'`: disable pre-turn automatic suggestions and `/handoff` micro-task downgrade.
+   * - `'suggest'` (default): surface a 1-click Choice Card when a normal chat task scores `>= threshold`.
+   * - `'auto'`: automatically start Swarm on complex tasks and downgrade tiny `/handoff` tasks unless `--force`.
+   */
+  autoDispatchMode?: AutoDispatchMode
+  /** Heuristic complexity/parallelism threshold (`0–100`, default `60`) for recommending Swarm. */
+  autoDispatchThreshold?: number
+  /** Enable mid-session dynamic escalation hints when a solo agent bloats or oscillates (default `true`). */
+  autoEscalationEnabled?: boolean
+  /** Solo session context token threshold triggering dynamic escalation hint (default `60_000`). */
+  autoEscalationContextTokens?: number
+  /** Consecutive failing test runs on the same target triggering oscillation escalation hint (default `2`). */
+  autoEscalationTestFailures?: number
 }
 
-export const DEFAULT_SWARM_CONFIG: Readonly<DshSwarmConfig & { readonly defaultAgentEnv: DefaultAgentEnv }> = Object.freeze({
+export const DEFAULT_SWARM_CONFIG: Readonly<
+  DshSwarmConfig & {
+    readonly defaultAgentEnv: DefaultAgentEnv
+    readonly autoDispatchMode: AutoDispatchMode
+    readonly autoDispatchThreshold: number
+    readonly autoEscalationEnabled: boolean
+    readonly autoEscalationContextTokens: number
+    readonly autoEscalationTestFailures: number
+  }
+> = Object.freeze({
   maxActiveWorkers: 4,
   defaultWorkspace: 'tree',
   watchdogIntervalMs: 30_000,
@@ -466,4 +550,9 @@ export const DEFAULT_SWARM_CONFIG: Readonly<DshSwarmConfig & { readonly defaultA
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
   minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB,
+  autoDispatchMode: 'suggest',
+  autoDispatchThreshold: DEFAULT_AUTO_DISPATCH_THRESHOLD,
+  autoEscalationEnabled: true,
+  autoEscalationContextTokens: DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+  autoEscalationTestFailures: DEFAULT_AUTO_ESCALATION_TEST_FAILURES,
 })

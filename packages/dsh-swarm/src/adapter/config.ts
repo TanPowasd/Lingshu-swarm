@@ -8,6 +8,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_SWARM_CONFIG,
+  type AutoDispatchMode,
   type DefaultAgentEnv,
   type DshSwarmConfig,
   type ProviderTariff,
@@ -77,6 +78,11 @@ export interface VolatileConfig {
   pwsh7Path?: MaybeVolatile<string | undefined>
   requirePwsh7?: MaybeVolatile<boolean>
   minFreeMemMb?: MaybeVolatile<number>
+  autoDispatchMode?: MaybeVolatile<AutoDispatchMode>
+  autoDispatchThreshold?: MaybeVolatile<number>
+  autoEscalationEnabled?: MaybeVolatile<boolean>
+  autoEscalationContextTokens?: MaybeVolatile<number>
+  autoEscalationTestFailures?: MaybeVolatile<number>
 }
 
 export const Config = z.object({
@@ -139,6 +145,11 @@ export const Config = z.object({
   pwsh7Path: z.string().volatile(),
   requirePwsh7: z.boolean().default(DEFAULT_SWARM_CONFIG.requirePwsh7).volatile(),
   minFreeMemMb: z.number().step(1).min(128).default(DEFAULT_SWARM_CONFIG.minFreeMemMb).volatile(),
+  autoDispatchMode: z.union(['off', 'suggest', 'auto']).default(DEFAULT_SWARM_CONFIG.autoDispatchMode).volatile(),
+  autoDispatchThreshold: z.number().step(1).min(0).max(100).default(DEFAULT_SWARM_CONFIG.autoDispatchThreshold).volatile(),
+  autoEscalationEnabled: z.boolean().default(DEFAULT_SWARM_CONFIG.autoEscalationEnabled).volatile(),
+  autoEscalationContextTokens: z.number().step(1).min(0).default(DEFAULT_SWARM_CONFIG.autoEscalationContextTokens).volatile(),
+  autoEscalationTestFailures: z.number().step(1).min(1).default(DEFAULT_SWARM_CONFIG.autoEscalationTestFailures).volatile(),
 })
 
 function readStr(val: MaybeVolatile<string | undefined> | undefined): string | undefined {
@@ -192,6 +203,22 @@ export function createConfigReader(rawConfig: Partial<Config> | Partial<Volatile
       : DEFAULT_SWARM_CONFIG.defaultAgentEnv
     const wslDistro = readStr(cfgObj.wslDistro) ?? DEFAULT_SWARM_CONFIG.wslDistro
     const pwsh7Path = readStr(cfgObj.pwsh7Path)
+    const autoDispatchModeRaw = readVolatile(cfgObj.autoDispatchMode)
+    const autoDispatchMode: AutoDispatchMode =
+      autoDispatchModeRaw === 'off' || autoDispatchModeRaw === 'suggest' || autoDispatchModeRaw === 'auto'
+        ? autoDispatchModeRaw
+        : DEFAULT_SWARM_CONFIG.autoDispatchMode
+    const autoDispatchThreshold = Math.min(
+      100,
+      Math.trunc(readNum(cfgObj.autoDispatchThreshold, DEFAULT_SWARM_CONFIG.autoDispatchThreshold, 0)),
+    )
+    const autoEscalationEnabled = readBool(cfgObj.autoEscalationEnabled, DEFAULT_SWARM_CONFIG.autoEscalationEnabled)
+    const autoEscalationContextTokens = Math.trunc(
+      readNum(cfgObj.autoEscalationContextTokens, DEFAULT_SWARM_CONFIG.autoEscalationContextTokens, 0),
+    )
+    const autoEscalationTestFailures = Math.trunc(
+      readNum(cfgObj.autoEscalationTestFailures, DEFAULT_SWARM_CONFIG.autoEscalationTestFailures, 1),
+    )
 
     return {
       ...DEFAULT_SWARM_CONFIG,
@@ -233,6 +260,11 @@ export function createConfigReader(rawConfig: Partial<Config> | Partial<Volatile
       ...(pwsh7Path !== undefined ? { pwsh7Path } : {}),
       requirePwsh7: readBool(cfgObj.requirePwsh7, DEFAULT_SWARM_CONFIG.requirePwsh7),
       minFreeMemMb: Math.trunc(readNum(cfgObj.minFreeMemMb, DEFAULT_SWARM_CONFIG.minFreeMemMb, 128)),
+      autoDispatchMode,
+      autoDispatchThreshold,
+      autoEscalationEnabled,
+      autoEscalationContextTokens,
+      autoEscalationTestFailures,
     }
   }
 }

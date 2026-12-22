@@ -1,5 +1,5 @@
 // src/adapter/index.ts
-import { brandString as brandString10 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString11 } from "@deepseek-ai/dsh-brand";
 
 // src/kernel/types.ts
 function moduleScopeId(moduleId) {
@@ -1118,6 +1118,9 @@ var SwarmKernel = class {
   }
 };
 
+// src/modules/auto-dispatch/index.ts
+import { brandString as brandString3 } from "@deepseek-ai/dsh-brand";
+
 // src/protocol/types.ts
 import { z } from "zod";
 var PLUGIN_NAME = "dsh-swarm";
@@ -1499,6 +1502,45 @@ var swarmStateViewSchema = z.object({
 import { z as z2 } from "zod";
 var circuitBreakerStateSchema = z2.enum(["closed", "open", "half_open"]);
 var defaultAgentEnvSchema = z2.enum(["auto", "wsl", "host"]);
+var DEFAULT_AUTO_DISPATCH_THRESHOLD = 60;
+var DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS = 6e4;
+var DEFAULT_AUTO_ESCALATION_TEST_FAILURES = 2;
+var autoDispatchModeSchema = z2.enum(["off", "suggest", "auto"]);
+var autoDispatchVerdictSchema = z2.enum(["single", "suggest_swarm", "auto_swarm"]);
+var autoDispatchDecisionSchema = z2.object({
+  score: z2.number().min(0).max(100),
+  threshold: z2.number().min(0).max(100),
+  verdict: autoDispatchVerdictSchema,
+  shouldUseSwarm: z2.boolean(),
+  reasons: z2.array(z2.string()),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z2.number().int().min(1).max(16),
+  savingsHint: z2.string(),
+  forced: z2.boolean().optional(),
+  downgradedFromHandoff: z2.boolean().optional(),
+  evaluatedAt: z2.number().nonnegative(),
+  elapsedMs: z2.number().nonnegative()
+});
+var autoEscalationTriggerSchema = z2.enum(["context_bloat", "test_oscillation"]);
+var autoEscalationSignalSchema = z2.object({
+  sessionId: z2.string().min(1),
+  trigger: autoEscalationTriggerSchema,
+  reason: z2.string().min(1),
+  contextTokens: z2.number().int().nonnegative().optional(),
+  consecutiveTestFailures: z2.number().int().nonnegative().optional(),
+  failingCommand: z2.string().optional(),
+  recommendedMode: handoffModeSchema,
+  recommendedWorkers: z2.number().int().min(1).max(16),
+  suggestedCommand: z2.string().min(1),
+  triggeredAt: z2.number().nonnegative()
+});
+var autoDispatchConfigSummarySchema = z2.object({
+  mode: autoDispatchModeSchema,
+  threshold: z2.number().int().min(0).max(100),
+  escalationEnabled: z2.boolean(),
+  escalationContextTokens: z2.number().int().nonnegative(),
+  escalationTestFailures: z2.number().int().positive()
+});
 var systemLoadPressureSchema = z2.enum(["normal", "elevated", "high", "critical"]);
 var triageInboxStageSchema = z2.union([z2.literal(1), z2.literal(2), z2.literal(3)]);
 var triageInboxKindSchema = z2.enum([
@@ -1787,7 +1829,12 @@ var DEFAULT_SWARM_CONFIG = Object.freeze({
   defaultAgentEnv: "auto",
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
-  minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB
+  minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB,
+  autoDispatchMode: "suggest",
+  autoDispatchThreshold: DEFAULT_AUTO_DISPATCH_THRESHOLD,
+  autoEscalationEnabled: true,
+  autoEscalationContextTokens: DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+  autoEscalationTestFailures: DEFAULT_AUTO_ESCALATION_TEST_FAILURES
 });
 
 // src/protocol/rpc.ts
@@ -1818,7 +1865,9 @@ var SWARM_RPC_METHODS = [
   "importCcSwitch",
   "relayToWorker",
   "answerQuestion",
-  "probeAgents"
+  "probeAgents",
+  "evaluateAutoDispatch",
+  "setAutoDispatchMode"
 ];
 
 // src/protocol/tools.ts
@@ -2112,6 +2161,1758 @@ function isPathOutsideOwnedPaths(relPosixPath, ownedPaths) {
     }
   }
   return true;
+}
+
+// src/modules/store-board/board.ts
+import { brandString as brandString2 } from "@deepseek-ai/dsh-brand";
+
+// src/modules/store-board/jsonl.ts
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
+function createSwarmDispatchMessage(input) {
+  return createUserMessage({
+    content: [{ type: "text", text: input.text }],
+    source: {
+      kind: DISPATCH_MESSAGE_SOURCE_KIND,
+      handoffId: input.handoffId,
+      reason: input.reason,
+      ...input.fromSeq !== void 0 ? { fromSeq: input.fromSeq } : {},
+      ...input.toSeq !== void 0 ? { toSeq: input.toSeq } : {}
+    }
+  });
+}
+function writeBoardRecord(session, input) {
+  const record = {
+    v: 1,
+    handoffId: input.handoffId,
+    seq: input.seq,
+    author: input.author,
+    authorRole: input.authorRole,
+    text: input.text,
+    mentions: parseMentions(input.text),
+    tag: input.tag ?? parseBoardTag(input.text),
+    screenshots: extractScreenshots(input.text),
+    channel: input.channel ?? DEFAULT_CHANNEL,
+    ...input.meta !== void 0 ? { meta: input.meta } : {},
+    ts: input.ts ?? Date.now()
+  };
+  const eventSeq = appendPluginRecord(session, BOARD_RECORD_TYPE, record);
+  return { eventSeq, record };
+}
+function writeRosterSnapshot(session, input) {
+  const record = {
+    v: 1,
+    handoffId: input.handoffId,
+    status: input.status,
+    mode: input.mode,
+    title: input.title,
+    objective: input.objective,
+    members: [...input.members],
+    plan: [...input.plan],
+    metrics: { ...input.metrics },
+    ...input.landHistory !== void 0 ? { landHistory: [...input.landHistory] } : {},
+    ...input.awaitingHuman !== void 0 ? { awaitingHuman: input.awaitingHuman } : {},
+    updatedAt: input.updatedAt ?? Date.now()
+  };
+  const eventSeq = appendPluginRecord(session, ROSTER_RECORD_TYPE, record);
+  return { eventSeq, record };
+}
+function writeDeltaRecord(session, delta) {
+  const eventSeq = appendPluginRecord(session, DELTA_RECORD_TYPE, delta);
+  return { eventSeq, record: delta };
+}
+
+// src/modules/store-board/board-routing.ts
+var MAX_WATCHDOG_NUDGES = 3;
+var MAX_COORDINATOR_STOP_NUDGES = 3;
+var MAX_WORKER_STOP_NUDGES = 1;
+var WAKEUP_PREVIEW_LIMIT = 500;
+function syncTriageExtras(telemetry, rootSessionId, state) {
+  if (telemetry === void 0 || state === null) return;
+  const blockedTasks = state.plan.filter((t) => t.status === "blocked").length;
+  const unlandedWorkers = state.members.filter(
+    (m) => m.role !== "coordinator" && m.workspaceMode === "tree" && m.state !== "killed" && m.landed !== true
+  ).length;
+  telemetry.updateTriageExtras(rootSessionId, { blockedTasks, unlandedWorkers });
+}
+function mergeAndFilterUnreadPosts(diskPosts, livePosts, effectiveSince, lowerName, mentionsOnly) {
+  const mergedBySeq = /* @__PURE__ */ new Map();
+  for (const p of diskPosts) mergedBySeq.set(p.seq, p);
+  for (const p of livePosts) mergedBySeq.set(p.seq, p);
+  return [...mergedBySeq.values()].sort((a, b) => a.seq - b.seq).filter((p) => {
+    if (p.seq <= effectiveSince) return false;
+    if (p.author.toLowerCase() === lowerName) return false;
+    if (!mentionsOnly) return true;
+    return p.mentions.some((m) => memberMatchesMention(lowerName, m));
+  });
+}
+function installStopGateViaGateway(params) {
+  const lowerName = params.memberName.toLowerCase();
+  const scope = workerScopeId(params.rootAgent.id, lowerName);
+  const disposePreStep = params.hooks.on("agent/pre-step", async ({ agent }, next) => {
+    params.clearParked(agent.id);
+    return next();
+  }, {
+    target: params.agentCtx,
+    phase: "policy",
+    scope,
+    label: `board:stop-gate-clear-parked:${lowerName}`
+  });
+  const disposeStopping = params.hooks.on("agent/turn-stopping", ({ agent, signal }) => {
+    if (signal.aborted) return;
+    if (params.isParked(agent.id)) return;
+    const state = params.store.getState(params.rootAgent.session);
+    if (state === null || state.status !== "active") return;
+    if (lowerName === "coordinator") {
+      const hasWorkingPeer = state.members.some((m) => m.role !== "coordinator" && m.state === "working");
+      const hasOpenTasks = state.plan.some((t) => t.status !== "done");
+      if (!hasWorkingPeer && !hasOpenTasks) return;
+      const count2 = (params.stopGateNudges.get(agent.id) ?? 0) + 1;
+      params.stopGateNudges.set(agent.id, count2);
+      if (count2 > MAX_COORDINATOR_STOP_NUDGES) return;
+      agent.steer(createSwarmDispatchMessage({
+        handoffId: state.handoffId,
+        reason: "stop-gate",
+        text: "当前仍有工作中的成员或未完成任务。若需等待成员回报，请调用 swarm_wait；若所有验证与合入已完成，请在公共板发布不带 @ 的 `[done] <摘要>` 收尾后再向用户汇报。"
+      }));
+      return;
+    }
+    const member = state.members.find((m) => m.name === lowerName);
+    if (member === void 0 || member.state === "killed") return;
+    if (params.postedSinceWake.has(agent.id)) return;
+    const count = (params.stopGateNudges.get(agent.id) ?? 0) + 1;
+    params.stopGateNudges.set(agent.id, count);
+    if (count > MAX_WORKER_STOP_NUDGES) return;
+    agent.steer(createSwarmDispatchMessage({
+      handoffId: state.handoffId,
+      reason: "stop-gate",
+      text: "你尚未在公共板汇报结果。请在同一轮内调用 post_message（以 `[done]` 或 `[blocked]` 开头并 `@目标成员`）并紧接着调用 swarm_wait 进入零成本等待。"
+    }));
+  }, {
+    target: params.agentCtx,
+    phase: "policy",
+    scope,
+    label: `board:stop-gate:${lowerName}`
+  });
+  return () => {
+    disposeStopping();
+    disposePreStep();
+    for (const sid of params.parkedWaiters.keys()) {
+      if (params.ctx.agents.get(sid) === void 0) params.cleanupAgent(sid);
+    }
+  };
+}
+async function sweepWatchdogRoots(deps) {
+  const cfg = deps.getConfig();
+  const stallThreshold = Math.max(5e3, cfg.stallTimeoutMs);
+  for (const [rootId, tracked] of deps.activeRoots.entries()) {
+    const state = deps.store.getState(tracked.rootAgent.session);
+    if (state === null || state.status !== "active") continue;
+    const workingMembers = state.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
+    if (deps.telemetry !== void 0) {
+      deps.telemetry.setBudgetPolicy(rootId, {
+        maxSwarmTokens: cfg.maxSwarmTokens,
+        maxEstimatedCostUsd: cfg.maxEstimatedCostUsd
+      });
+      const alerts = deps.telemetry.inspectWatchdog(rootId, {
+        workingMembers,
+        workerSilenceTimeoutMs: cfg.workerSilenceTimeoutMs,
+        softHeartbeatSteps: cfg.workerSoftHeartbeatSteps,
+        maxWorkerSteps: cfg.maxWorkerSteps,
+        now: deps.now
+      });
+      let trippedExceeded = false;
+      for (const alert of alerts) {
+        if (alert.kind === "budget_exceeded") {
+          if (tracked.budgetExceededTripped) continue;
+          tracked.budgetExceededTripped = true;
+          trippedExceeded = true;
+          const tok = deps.telemetry.getTokenSummary(rootId);
+          deps.store.syncMetrics(tracked.rootAgent.session, state.handoffId, {
+            tokenUsage: tok.tokenTotals,
+            cacheHitRate: tok.cacheHitRate,
+            boostShare: tok.boostShare,
+            budgetPct: tok.budgetPct
+          }, deps.now);
+          deps.store.appendBoardPost(tracked.rootAgent.session, {
+            handoffId: state.handoffId,
+            author: "watchdog",
+            authorRole: "system",
+            tag: "checkpoint",
+            text: `[checkpoint] ${alert.detail}`
+          });
+          if (deps.onBudgetExceeded !== void 0) await deps.onBudgetExceeded(tracked.rootAgent, alert);
+          else await deps.sessions.pauseAllForRoot(tracked.rootAgent);
+          break;
+        }
+        if (alert.kind === "budget_warn") {
+          const tok = deps.telemetry.getTokenSummary(rootId);
+          deps.store.syncMetrics(tracked.rootAgent.session, state.handoffId, {
+            tokenUsage: tok.tokenTotals,
+            cacheHitRate: tok.cacheHitRate,
+            boostShare: tok.boostShare,
+            budgetPct: tok.budgetPct
+          }, deps.now);
+          await deps.postMessage(tracked.rootAgent, {
+            author: "watchdog",
+            authorRole: "system",
+            tag: "checkpoint",
+            text: `[checkpoint] @coordinator ${alert.detail}`
+          });
+          continue;
+        }
+        if (alert.kind === "step_soft_heartbeat" && alert.member !== void 0) {
+          const workerAgent = deps.sessions.getLiveWorker(rootId, alert.member);
+          if (workerAgent !== void 0 && workerAgent.status === "running") {
+            workerAgent.steer(createSwarmDispatchMessage({
+              handoffId: state.handoffId,
+              reason: "step-heartbeat",
+              text: `[步数心跳提醒] ${alert.detail}`
+            }));
+          }
+          continue;
+        }
+        if (alert.kind === "step_hard_limit" && alert.member !== void 0) {
+          const lastAlert = tracked.hardLimitAlertsByMember.get(alert.member) ?? 0;
+          if (deps.now - lastAlert < stallThreshold) continue;
+          tracked.hardLimitAlertsByMember.set(alert.member, deps.now);
+          const workerAgent = deps.sessions.getLiveWorker(rootId, alert.member);
+          if (workerAgent !== void 0 && workerAgent.status === "running") {
+            workerAgent.steer(createSwarmDispatchMessage({
+              handoffId: state.handoffId,
+              reason: "step-heartbeat",
+              text: `[硬步数上限] ${alert.detail} 请立即停止额外探索，在公共板发布 [checkpoint] 或 [blocked] 并调用 swarm_wait 等待指令。`
+            }));
+          }
+          await deps.postMessage(tracked.rootAgent, {
+            author: "watchdog",
+            authorRole: "system",
+            tag: "stall",
+            text: `[stall] @coordinator ${alert.detail}`
+          });
+          continue;
+        }
+        if (alert.kind === "oscillation_loop" && alert.member !== void 0) {
+          await deps.postMessage(tracked.rootAgent, {
+            author: "watchdog",
+            authorRole: "system",
+            tag: "stall",
+            text: `[stall] @coordinator @${alert.member} ${alert.detail} 建议切换 Boost 推理或由协调者介入排查根因。`
+          });
+          continue;
+        }
+        if (alert.kind === "silent_worker" && alert.member !== void 0) {
+          const rec = tracked.silentAlertsByMember.get(alert.member) ?? { count: 0, lastAt: 0 };
+          if (rec.count >= MAX_WATCHDOG_NUDGES) continue;
+          const silenceBackoff = Math.max(5e3, cfg.workerSilenceTimeoutMs) * Math.pow(2, rec.count);
+          if (rec.lastAt > 0 && deps.now - rec.lastAt < silenceBackoff) continue;
+          tracked.silentAlertsByMember.set(alert.member, { count: rec.count + 1, lastAt: deps.now });
+          await deps.postMessage(tracked.rootAgent, {
+            author: "watchdog",
+            authorRole: "system",
+            tag: "stall",
+            text: `[stall] @coordinator ${alert.detail}`
+          });
+        }
+      }
+      if (trippedExceeded) continue;
+    }
+    const anyWorkerWorking = workingMembers.length > 0;
+    const rootRunning = tracked.rootAgent.status === "running" && !deps.headlessCoordWaiters.has(rootId);
+    if (anyWorkerWorking || rootRunning) {
+      tracked.lastActivityAt = deps.now;
+      continue;
+    }
+    const hasUnfinishedPlan = state.plan.some((t) => t.status !== "done");
+    const hasWaitingWorkers = state.members.some((m) => m.role !== "coordinator" && m.state === "waiting");
+    if (!hasUnfinishedPlan && !hasWaitingWorkers) continue;
+    const backoff = stallThreshold * Math.pow(2, tracked.stallNudgeCount);
+    const quietSince = Math.max(tracked.lastActivityAt, tracked.lastNudgeAt);
+    if (deps.now - quietSince < backoff || tracked.stallNudgeCount >= MAX_WATCHDOG_NUDGES) continue;
+    tracked.stallNudgeCount += 1;
+    tracked.lastNudgeAt = deps.now;
+    const pendingSummary = state.plan.filter((t) => t.status !== "done").slice(0, 5).map((t) => `${t.id}(${t.status}${t.owner ? `/@${t.owner}` : ""})`).join(", ");
+    await deps.postMessage(tracked.rootAgent, {
+      author: "watchdog",
+      authorRole: "system",
+      tag: "stall",
+      text: `[stall] @coordinator 检测到全员均已停驻/休眠但协作尚未结束${pendingSummary ? `（未完成任务：${pendingSummary}）` : ""}，请检查进度、唤醒受阻成员或收尾发布 [done]。`
+    });
+  }
+}
+
+// src/modules/store-board/board-controls.ts
+import { brandString } from "@deepseek-ai/dsh-brand";
+async function runSteerWorker(deps, rootSessionId, memberName, message, channel) {
+  const rootAgent = deps.resolveRootAgent(rootSessionId);
+  if (rootAgent === void 0) throw new Error("dsh-swarm: root session is not active");
+  const state = deps.store.getState(rootAgent.session);
+  if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
+  const lowerName = memberName.toLowerCase();
+  const member = state.members.find((m) => m.name === lowerName);
+  if (member === void 0) throw new Error(`dsh-swarm: unknown member "${memberName}"`);
+  if (member.state === "killed") throw new Error(`dsh-swarm: cannot steer permanently killed member "${lowerName}"`);
+  const cleanMessage = message.trim();
+  if (!cleanMessage) throw new Error("dsh-swarm: steer message cannot be empty");
+  const safeChannel = typeof channel === "string" && channel.trim().length > 0 ? channel.trim().slice(0, 64) : DEFAULT_CHANNEL;
+  const boardText = `@${lowerName} ${cleanMessage}`;
+  const record = deps.store.appendBoardPost(rootAgent.session, {
+    handoffId: state.handoffId,
+    author: "human",
+    authorRole: "human",
+    text: boardText,
+    channel: safeChannel,
+    meta: { kind: "steer" }
+  });
+  deps.touchActivity(rootAgent.id);
+  const targetSid = member.role === "coordinator" ? rootAgent.id : member.sessionId ? brandString(member.sessionId) : void 0;
+  if (targetSid !== void 0) {
+    deps.clearParked(targetSid);
+    deps.clearPostedOnWake(targetSid);
+  }
+  const delivery = await deps.sessions.steerMember(
+    rootAgent,
+    lowerName,
+    `[人工即时改向 #${record.seq}] ${cleanMessage}`,
+    "steer"
+  );
+  if (delivery !== "queued" && targetSid !== void 0 && boardText.length <= WAKEUP_PREVIEW_LIMIT) {
+    deps.recordDeliveredSeq(targetSid, record.seq);
+  }
+  if (member.state !== "working") {
+    deps.store.patchMember(rootAgent.session, state.handoffId, lowerName, { state: "working" });
+  }
+  return {
+    ok: true,
+    workerName: lowerName,
+    delivery,
+    seq: record.seq,
+    state: deps.store.getState(rootAgent.session)
+  };
+}
+async function runRejectAndRetryWorker(deps, rootSessionId, memberName, reason, forceBoostOrOptions) {
+  const rootAgent = deps.resolveRootAgent(rootSessionId);
+  if (rootAgent === void 0) throw new Error("dsh-swarm: root session is not active");
+  const state = deps.store.getState(rootAgent.session);
+  if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
+  const lowerName = memberName.toLowerCase();
+  const member = state.members.find((m) => m.name === lowerName);
+  if (member === void 0 || member.role === "coordinator") {
+    throw new Error(`dsh-swarm: unknown worker "${memberName}"`);
+  }
+  if (member.state === "killed") {
+    throw new Error(`dsh-swarm: cannot reject permanently killed member "${lowerName}"`);
+  }
+  const forceBoost = typeof forceBoostOrOptions === "boolean" ? forceBoostOrOptions : forceBoostOrOptions?.forceBoost === true;
+  const taskId = typeof forceBoostOrOptions === "object" && forceBoostOrOptions !== null ? forceBoostOrOptions.taskId : void 0;
+  const esc = await deps.sessions.recordFailureAndEscalateIfNeeded(
+    rootAgent,
+    lowerName,
+    { ...taskId !== void 0 ? { taskId } : {}, forceBoost }
+  );
+  const cleanReason = reason.trim() || "验收未通过，请按反馈修正后重新提交验证。";
+  const boostNote = esc.escalated && esc.model ? `（已自动升档 Boost: ${esc.model.provider}/${esc.model.model}${esc.model.reasoningEffort ? `:${esc.model.reasoningEffort}` : ""}）` : "";
+  const boardText = `@${lowerName} [blocked] 驳回重做（第 ${esc.attempts} 次）${boostNote}：${cleanReason}`;
+  const record = deps.store.appendBoardPost(rootAgent.session, {
+    handoffId: state.handoffId,
+    author: "human",
+    authorRole: "human",
+    tag: "blocked",
+    text: boardText,
+    meta: {
+      kind: "reject-retry",
+      attempts: esc.attempts,
+      escalated: esc.escalated,
+      ...taskId !== void 0 ? { taskId } : {}
+    }
+  });
+  deps.touchActivity(rootAgent.id);
+  const targetSid = member.sessionId ? brandString(member.sessionId) : void 0;
+  if (targetSid !== void 0) {
+    deps.clearParked(targetSid);
+    deps.clearPostedOnWake(targetSid);
+  }
+  const delivery = await deps.sessions.steerMember(
+    rootAgent,
+    lowerName,
+    `[驳回重做 #${record.seq}] 第 ${esc.attempts} 次重试${boostNote}：${cleanReason}`,
+    "reject-retry"
+  );
+  if (delivery !== "queued" && targetSid !== void 0 && boardText.length <= WAKEUP_PREVIEW_LIMIT) {
+    deps.recordDeliveredSeq(targetSid, record.seq);
+  }
+  const latestMember = deps.store.getState(rootAgent.session)?.members.find((m) => m.name === lowerName);
+  if (latestMember !== void 0 && latestMember.state !== "working") {
+    deps.store.patchMember(rootAgent.session, state.handoffId, lowerName, { state: "working" });
+  }
+  return {
+    ok: true,
+    workerName: lowerName,
+    attempts: esc.attempts,
+    escalated: esc.escalated,
+    delivery,
+    ...esc.model !== void 0 ? { model: esc.model } : {},
+    seq: record.seq,
+    state: deps.store.getState(rootAgent.session)
+  };
+}
+
+// src/modules/store-board/board.ts
+var SwarmBoardRuntime = class {
+  constructor(ctx, store, sessions, getConfig, onClosingDone, options = {}) {
+    this.ctx = ctx;
+    this.store = store;
+    this.sessions = sessions;
+    this.getConfig = getConfig;
+    this.onClosingDone = onClosingDone;
+    this.options = options;
+    this.telemetry = options.telemetry;
+    this.unlandedTreeChecker = options.getUnlandedTreeMembers;
+    this.events = options.events;
+    this.ownsHooks = options.hooks === void 0;
+    this.hooks = options.hooks ?? new DshHookGateway(ctx);
+  }
+  parkedWaiters = /* @__PURE__ */ new Map();
+  postedSinceWake = /* @__PURE__ */ new Set();
+  stopGateNudges = /* @__PURE__ */ new Map();
+  lastDeliveredSeqByAgent = /* @__PURE__ */ new Map();
+  activeRoots = /* @__PURE__ */ new Map();
+  headlessCoordWaiters = /* @__PURE__ */ new Map();
+  hooks;
+  ownsHooks;
+  events;
+  telemetry;
+  unlandedTreeChecker;
+  watchdogRunning = false;
+  /** Bind live `BoardSessionPort` when microkernel constructs `store-board` before `orchestrator`. */
+  bindSessions(sessions) {
+    this.sessions = sessions;
+  }
+  /** Bind late-wired `getUnlandedTreeMembers` checker (e.g. `worktrees.hasUnlandedChanges` from `adapter`). */
+  bindUnlandedTreeChecker(fn) {
+    this.unlandedTreeChecker = fn;
+  }
+  /** Late-bind `LiveTelemetryHub` for standalone non-kernel wiring. */
+  attachTelemetry(telemetry) {
+    this.telemetry = telemetry;
+  }
+  trackRoot(rootAgent) {
+    this.sessions.registerRoot(rootAgent);
+    const cfg = this.getConfig();
+    this.telemetry?.setBudgetPolicy(rootAgent.id, {
+      maxSwarmTokens: cfg.maxSwarmTokens,
+      maxEstimatedCostUsd: cfg.maxEstimatedCostUsd
+    });
+    if (this.store.isReady()) {
+      try {
+        syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
+      } catch {
+      }
+    }
+    const existing = this.activeRoots.get(rootAgent.id);
+    const now = Date.now();
+    if (existing !== void 0) {
+      existing.lastActivityAt = now;
+      existing.stallNudgeCount = 0;
+      existing.budgetExceededTripped = false;
+      return;
+    }
+    this.activeRoots.set(rootAgent.id, {
+      rootAgent,
+      lastActivityAt: now,
+      stallNudgeCount: 0,
+      lastNudgeAt: 0,
+      budgetExceededTripped: false,
+      silentAlertsByMember: /* @__PURE__ */ new Map(),
+      hardLimitAlertsByMember: /* @__PURE__ */ new Map()
+    });
+  }
+  untrackRoot(rootSessionId) {
+    this.sessions.unregisterRoot(rootSessionId);
+    const waiter = this.headlessCoordWaiters.get(rootSessionId);
+    if (waiter !== void 0) {
+      this.headlessCoordWaiters.delete(rootSessionId);
+      waiter.reject(new Error("dsh-swarm: /handoff 协作已结束或被终止"));
+    }
+    const tracked = this.activeRoots.get(rootSessionId);
+    if (tracked !== void 0 && this.store.isReady()) {
+      try {
+        const st = this.store.getState(tracked.rootAgent.session);
+        if (st !== null) {
+          for (const m of st.members) {
+            if (m.sessionId) this.cleanupAgent(brandString2(m.sessionId));
+          }
+        }
+      } catch {
+      }
+    }
+    this.activeRoots.delete(rootSessionId);
+    this.cleanupAgent(rootSessionId);
+    for (const [sid, w] of this.parkedWaiters.entries()) {
+      if (w.rootSessionId === rootSessionId) this.cleanupAgent(sid);
+    }
+  }
+  cleanupAgent(agentId) {
+    this.parkedWaiters.delete(agentId);
+    this.postedSinceWake.delete(agentId);
+    this.stopGateNudges.delete(agentId);
+    this.lastDeliveredSeqByAgent.delete(agentId);
+  }
+  recordDeliveredSeq(agentId, seq) {
+    if (!Number.isFinite(seq) || seq <= 0) return;
+    const intSeq = Math.trunc(seq);
+    const prev = this.lastDeliveredSeqByAgent.get(agentId) ?? 0;
+    if (intSeq > prev) this.lastDeliveredSeqByAgent.set(agentId, intSeq);
+  }
+  getDeliveredCursor(agentId) {
+    return this.lastDeliveredSeqByAgent.get(agentId) ?? 0;
+  }
+  touchActivity(rootSessionId) {
+    const tracked = this.activeRoots.get(rootSessionId);
+    if (tracked !== void 0) {
+      tracked.lastActivityAt = Date.now();
+      tracked.stallNudgeCount = 0;
+    }
+  }
+  isParkedOnSwarmWait(agentId) {
+    return this.parkedWaiters.has(agentId);
+  }
+  clearParked(agentId) {
+    this.parkedWaiters.delete(agentId);
+  }
+  markPosted(agentId) {
+    this.postedSinceWake.add(agentId);
+    this.stopGateNudges.set(agentId, 0);
+  }
+  clearPostedOnWake(agentId) {
+    this.postedSinceWake.delete(agentId);
+    this.stopGateNudges.set(agentId, 0);
+  }
+  clearMemberWatchdogAlerts(rootSessionId, memberName) {
+    const tracked = this.activeRoots.get(rootSessionId);
+    if (tracked === void 0) return;
+    const key = memberName.toLowerCase();
+    tracked.silentAlertsByMember.delete(key);
+    tracked.hardLimitAlertsByMember.delete(key);
+  }
+  handleWorkerIdle(rootSessionId, memberName, agent) {
+    this.touchActivity(rootSessionId);
+    this.clearMemberWatchdogAlerts(rootSessionId, memberName);
+    this.telemetry?.recordTurnIdle(rootSessionId, memberName);
+    if (this.isParkedOnSwarmWait(agent.id)) return;
+    const tracked = this.activeRoots.get(rootSessionId);
+    if (tracked === void 0) return;
+    const state = this.store.getState(tracked.rootAgent.session);
+    if (state === null) return;
+    const member = state.members.find((m) => m.name === memberName.toLowerCase());
+    if (member === void 0 || member.state === "killed" || member.state === "waiting") return;
+    this.store.patchMember(tracked.rootAgent.session, state.handoffId, memberName, { state: "waiting" });
+    syncTriageExtras(this.telemetry, rootSessionId, this.store.getState(tracked.rootAgent.session));
+  }
+  resolveRootAgent(rootSessionId) {
+    return this.activeRoots.get(rootSessionId)?.rootAgent ?? this.ctx.agents.get(rootSessionId);
+  }
+  async postMessage(rootAgent, input) {
+    const state = this.store.getState(rootAgent.session);
+    if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
+    const safeChannel = typeof input.channel === "string" && input.channel.trim().length > 0 ? input.channel.trim().slice(0, 64) : DEFAULT_CHANNEL;
+    const record = this.store.appendBoardPost(rootAgent.session, {
+      handoffId: state.handoffId,
+      author: input.author,
+      authorRole: input.authorRole,
+      text: input.text,
+      tag: input.tag,
+      channel: safeChannel,
+      meta: input.meta
+    });
+    if (input.author !== "watchdog") this.touchActivity(rootAgent.id);
+    const authorLower = input.author.toLowerCase();
+    const authorMember = state.members.find((m) => m.name === authorLower);
+    if (authorMember !== void 0) {
+      this.clearMemberWatchdogAlerts(rootAgent.id, authorMember.name);
+      const authorSid = authorMember.role === "coordinator" ? rootAgent.id : authorMember.sessionId ? brandString2(authorMember.sessionId) : void 0;
+      if (authorSid !== void 0) this.markPosted(authorSid);
+      if (authorMember.lastPostedSeq !== record.seq) {
+        this.store.patchMember(rootAgent.session, state.handoffId, authorMember.name, { lastPostedSeq: record.seq });
+      }
+    }
+    if (authorLower === "coordinator" && record.tag === "done" && record.mentions.length === 0) {
+      if (input.meta?.discardUnlanded !== true) {
+        const unlandedMembers = await this.findUnlandedTreeMembers(rootAgent, state);
+        if (unlandedMembers.length > 0) {
+          const warning = `无法收尾关闭：仍有未合入的 tree 工作树 [${unlandedMembers.join(", ")}]。请先执行 swarm{action:"land"} 合入，或确认放弃未合入修改后以 meta:{discardUnlanded:true} 再次发布 [done]。`;
+          this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: state.handoffId, post: record, woke: [], ts: record.ts });
+          return { record, woke: [], blockedClose: true, unlandedMembers, warning };
+        }
+      }
+      if (this.telemetry !== void 0) {
+        const tok = this.telemetry.getTokenSummary(rootAgent.id);
+        this.store.syncMetrics(rootAgent.session, state.handoffId, {
+          tokenUsage: tok.tokenTotals,
+          cacheHitRate: tok.cacheHitRate,
+          boostShare: tok.boostShare,
+          budgetPct: tok.budgetPct
+        });
+      }
+      this.store.updateStatus(rootAgent.session, state.handoffId, "done");
+      this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: state.handoffId, post: record, woke: [], ts: record.ts });
+      await this.onClosingDone?.(rootAgent);
+      return { record, woke: [] };
+    }
+    const latestState = this.store.getState(rootAgent.session) ?? state;
+    if (latestState.status !== "active") {
+      this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: latestState.handoffId, post: record, woke: [], ts: record.ts });
+      return { record, woke: [] };
+    }
+    const wokeNames = [];
+    let taggedVerifierOrCritic = false;
+    const now = Date.now();
+    for (const m of latestState.members) {
+      if (m.name === authorLower || !shouldWakeMember(m, record)) continue;
+      if (m.role === "verifier" || m.role === "critic") taggedVerifierOrCritic = true;
+      const targetSid = m.role === "coordinator" ? rootAgent.id : m.sessionId ? brandString2(m.sessionId) : void 0;
+      if (targetSid !== void 0) {
+        this.clearParked(targetSid);
+        this.clearPostedOnWake(targetSid);
+      }
+      if (m.state !== "working") {
+        this.store.patchMember(rootAgent.session, latestState.handoffId, m.name, { state: "working" }, void 0, now);
+      }
+      wokeNames.push(m.name);
+    }
+    if (input.author === "watchdog") {
+      this.store.syncMetrics(rootAgent.session, latestState.handoffId, { metricsDelta: { stallNudges: 1 } }, now);
+    }
+    if (this.getConfig().autoAdvanceDag !== false && taggedVerifierOrCritic) {
+      const explicitTaskId = typeof input.meta?.taskId === "string" ? input.meta.taskId : void 0;
+      const toVerify = latestState.plan.filter((task) => (explicitTaskId !== void 0 && task.id === explicitTaskId || authorLower !== "coordinator" && task.owner?.toLowerCase() === authorLower) && task.status === "in_progress").map((task) => ({ ...task, status: "verifying", updatedAt: now }));
+      if (toVerify.length > 0) this.store.upsertPlan(rootAgent.session, latestState.handoffId, toVerify, false, now);
+    }
+    const isTruncated = record.text.length > WAKEUP_PREVIEW_LIMIT;
+    const previewBody = isTruncated ? `${record.text.slice(0, WAKEUP_PREVIEW_LIMIT)}…（全文请调用 read_board{seqs:[${record.seq}]} 读取）` : record.text;
+    const wakeupText = `[公共板新消息 #${record.seq}] @${record.author}${record.tag !== "note" ? ` [${record.tag}]` : ""}: ${previewBody}`;
+    for (const targetName of wokeNames) {
+      const targetMember = latestState.members.find((m) => m.name === targetName);
+      const targetSid = targetMember?.role === "coordinator" ? rootAgent.id : targetMember?.sessionId ? brandString2(targetMember.sessionId) : void 0;
+      if (targetName === "coordinator") {
+        const headlessWaiter = this.headlessCoordWaiters.get(rootAgent.id);
+        if (headlessWaiter !== void 0) {
+          this.headlessCoordWaiters.delete(rootAgent.id);
+          headlessWaiter.resolve();
+          continue;
+        }
+      } else if (record.tag === "blocked" && (input.authorRole === "verifier" || input.authorRole === "critic")) {
+        let rejectedTaskId;
+        if (this.getConfig().autoAdvanceDag !== false) {
+          const explicitTaskId = typeof input.meta?.taskId === "string" ? input.meta.taskId : void 0;
+          const curState = this.store.getState(rootAgent.session) ?? latestState;
+          const blockedTasks = curState.plan.filter((t) => explicitTaskId !== void 0 && t.id === explicitTaskId || t.owner?.toLowerCase() === targetName && (t.status === "verifying" || t.status === "in_progress"));
+          if (blockedTasks.length > 0) {
+            rejectedTaskId = blockedTasks[0].id;
+            this.store.upsertPlan(
+              rootAgent.session,
+              latestState.handoffId,
+              blockedTasks.map((t) => ({ ...t, status: "blocked", updatedAt: Date.now() })),
+              false
+            );
+          }
+        }
+        try {
+          await this.sessions.recordFailureAndEscalateIfNeeded(
+            rootAgent,
+            targetName,
+            rejectedTaskId !== void 0 ? { taskId: rejectedTaskId } : void 0
+          );
+        } catch {
+        }
+      }
+      try {
+        const delivery = await this.sessions.dispatchMessage(
+          rootAgent,
+          targetName,
+          wakeupText,
+          input.author === "watchdog" ? "watchdog-nudge" : "board-wake",
+          { fromSeq: record.seq, toSeq: record.seq }
+        );
+        if (delivery === "dispatched" && !isTruncated && targetSid !== void 0) {
+          this.recordDeliveredSeq(targetSid, record.seq);
+        }
+      } catch {
+      }
+    }
+    syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
+    this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: latestState.handoffId, post: record, woke: wokeNames, ts: record.ts });
+    return { record, woke: wokeNames };
+  }
+  async findUnlandedTreeMembers(rootAgent, state) {
+    if (this.unlandedTreeChecker !== void 0) {
+      return await this.unlandedTreeChecker(rootAgent, state);
+    }
+    return state.members.filter((m) => m.role !== "coordinator" && m.workspaceMode === "tree" && m.landed !== true && m.state !== "killed").map((m) => m.name);
+  }
+  async advanceDagOnLand(rootAgent, memberName, verified) {
+    if (!verified || this.getConfig().autoAdvanceDag === false) {
+      return { completedTaskIds: [], wokenTasks: [] };
+    }
+    const state = this.store.getState(rootAgent.session);
+    if (state === null || state.plan.length === 0) return { completedTaskIds: [], wokenTasks: [] };
+    const lowerName = memberName.toLowerCase();
+    const now = Date.now();
+    const prevReadyIds = new Set(state.plan.filter((t) => isTaskReady(t, state.plan)).map((t) => t.id));
+    const completed = state.plan.filter((t) => t.owner?.toLowerCase() === lowerName && t.status !== "done").map((t) => ({ ...t, status: "done", updatedAt: now }));
+    if (completed.length === 0) return { completedTaskIds: [], wokenTasks: [] };
+    this.store.upsertPlan(rootAgent.session, state.handoffId, completed, false, now);
+    this.sessions.resetMemberFailureCount(rootAgent.id, lowerName);
+    const updatedState = this.store.getState(rootAgent.session) ?? state;
+    const wokenTasks = [];
+    const toStart = [];
+    for (const t of updatedState.plan) {
+      if (t.status !== "pending" || prevReadyIds.has(t.id) || !isTaskReady(t, updatedState.plan)) continue;
+      if (t.owner && updatedState.members.some((m) => m.name === t.owner.toLowerCase() && m.state !== "killed")) {
+        toStart.push({ ...t, status: "in_progress", updatedAt: now });
+        wokenTasks.push({ taskId: t.id, owner: t.owner.toLowerCase() });
+      }
+    }
+    if (toStart.length > 0) {
+      this.store.upsertPlan(rootAgent.session, state.handoffId, toStart, false, now);
+      for (const item of toStart) {
+        const owner = item.owner.toLowerCase();
+        await this.postMessage(rootAgent, {
+          author: "watchdog",
+          authorRole: "system",
+          tag: "note",
+          text: `@${owner} 前置任务已合入验证通过，下游任务 \`${item.id}\`（${item.title}）已自动解锁为进行中，请继续推进。`,
+          meta: { taskId: item.id, autoUnlocked: true }
+        });
+      }
+    }
+    syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
+    return { completedTaskIds: completed.map((t) => t.id), wokenTasks };
+  }
+  controlDeps() {
+    return {
+      resolveRootAgent: (id) => this.resolveRootAgent(id),
+      store: this.store,
+      sessions: this.sessions,
+      touchActivity: (id) => this.touchActivity(id),
+      clearParked: (id) => this.clearParked(id),
+      clearPostedOnWake: (id) => this.clearPostedOnWake(id),
+      recordDeliveredSeq: (id, seq) => this.recordDeliveredSeq(id, seq)
+    };
+  }
+  steerWorker(rootSessionId, memberName, message, channel) {
+    return runSteerWorker(this.controlDeps(), rootSessionId, memberName, message, channel);
+  }
+  rejectAndRetryWorker(rootSessionId, memberName, reason, forceBoostOrOptions) {
+    return runRejectAndRetryWorker(this.controlDeps(), rootSessionId, memberName, reason, forceBoostOrOptions);
+  }
+  async swarmWait(rootAgent, callerAgent, memberName, since, mentionsOnly, exec) {
+    const state = this.store.getState(rootAgent.session);
+    if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
+    const allPosts = await this.store.readAllBoardPosts(rootAgent.session, state.handoffId);
+    const freshState = this.store.getState(rootAgent.session);
+    if (freshState === null || freshState.status !== "active") {
+      this.clearParked(callerAgent.id);
+      return { wokeImmediately: false, headSeq: freshState?.boardHeadSeq ?? state.boardHeadSeq, posts: [] };
+    }
+    const cursor = this.getDeliveredCursor(callerAgent.id);
+    const effectiveSince = since === void 0 || !Number.isFinite(since) ? cursor : Math.min(Math.max(0, Math.trunc(since)), cursor);
+    const lowerName = memberName.toLowerCase();
+    const unread = mergeAndFilterUnreadPosts(allPosts, freshState.board, effectiveSince, lowerName, mentionsOnly);
+    if (unread.length > 0) {
+      this.clearParked(callerAgent.id);
+      this.recordDeliveredSeq(callerAgent.id, unread[unread.length - 1].seq);
+      return { wokeImmediately: true, headSeq: freshState.boardHeadSeq, posts: unread };
+    }
+    const isHeadlessOneShot = this.ctx.get("appExit") !== void 0 && this.ctx.get("webServer") === void 0;
+    if (lowerName === "coordinator" && isHeadlessOneShot) {
+      this.telemetry?.recordTurnIdle(rootAgent.id, lowerName);
+      this.store.patchMember(rootAgent.session, freshState.handoffId, lowerName, {
+        state: "waiting",
+        wakeMode: mentionsOnly ? "mentions" : "all",
+        waitSince: effectiveSince
+      });
+      await new Promise((resolve15, reject) => {
+        const onAbort = () => {
+          this.headlessCoordWaiters.delete(rootAgent.id);
+          reject(exec.signal.reason ?? new Error("dsh-swarm: headless coordinator swarm_wait aborted"));
+        };
+        if (exec.signal.aborted) {
+          onAbort();
+          return;
+        }
+        exec.signal.addEventListener("abort", onAbort, { once: true });
+        this.headlessCoordWaiters.set(rootAgent.id, {
+          resolve: () => {
+            exec.signal.removeEventListener("abort", onAbort);
+            this.headlessCoordWaiters.delete(rootAgent.id);
+            resolve15();
+          },
+          reject: (err) => {
+            exec.signal.removeEventListener("abort", onAbort);
+            this.headlessCoordWaiters.delete(rootAgent.id);
+            reject(err);
+          }
+        });
+      });
+      const beforeReadState = this.store.getState(rootAgent.session) ?? state;
+      const latestPosts = await this.store.readAllBoardPosts(rootAgent.session, beforeReadState.handoffId);
+      const freshAfterWake = this.store.getState(rootAgent.session) ?? beforeReadState;
+      const freshUnread = mergeAndFilterUnreadPosts(latestPosts, freshAfterWake.board, effectiveSince, lowerName, mentionsOnly);
+      if (freshUnread.length > 0) this.recordDeliveredSeq(callerAgent.id, freshUnread[freshUnread.length - 1].seq);
+      this.telemetry?.recordTurnStart(rootAgent.id, lowerName);
+      this.store.patchMember(rootAgent.session, freshAfterWake.handoffId, lowerName, { state: "working" });
+      return { wokeImmediately: true, headSeq: freshAfterWake.boardHeadSeq, posts: freshUnread };
+    }
+    this.parkedWaiters.set(callerAgent.id, { memberName: lowerName, rootSessionId: rootAgent.id, since: effectiveSince, mentionsOnly });
+    this.stopGateNudges.set(callerAgent.id, 0);
+    this.telemetry?.recordTurnIdle(rootAgent.id, lowerName);
+    this.store.patchMember(rootAgent.session, freshState.handoffId, lowerName, {
+      state: "waiting",
+      wakeMode: mentionsOnly ? "mentions" : "all",
+      waitSince: effectiveSince
+    });
+    exec.concludeTurn();
+    return { wokeImmediately: false, headSeq: freshState.boardHeadSeq, posts: [] };
+  }
+  installStopGate(agentCtx, rootAgent, memberName) {
+    return installStopGateViaGateway({
+      hooks: this.hooks,
+      ctx: this.ctx,
+      agentCtx,
+      rootAgent,
+      memberName,
+      store: this.store,
+      isParked: (id) => this.isParkedOnSwarmWait(id),
+      clearParked: (id) => this.clearParked(id),
+      postedSinceWake: this.postedSinceWake,
+      stopGateNudges: this.stopGateNudges,
+      parkedWaiters: this.parkedWaiters,
+      cleanupAgent: (id) => this.cleanupAgent(id)
+    });
+  }
+  startWatchdog() {
+    return this.ctx.effect(() => {
+      const intervalMs = Math.max(2e3, this.getConfig().watchdogIntervalMs);
+      const timer = setInterval(() => {
+        if (!this.watchdogRunning) void this.tickWatchdog().catch(() => {
+        });
+      }, intervalMs);
+      timer.unref?.();
+      return () => {
+        clearInterval(timer);
+      };
+    });
+  }
+  async tickWatchdog(now = Date.now()) {
+    if (this.watchdogRunning || !this.store.isReady()) return;
+    this.watchdogRunning = true;
+    try {
+      await sweepWatchdogRoots({
+        activeRoots: this.activeRoots,
+        store: this.store,
+        sessions: this.sessions,
+        telemetry: this.telemetry,
+        getConfig: this.getConfig,
+        headlessCoordWaiters: this.headlessCoordWaiters,
+        onBudgetExceeded: this.options.onBudgetExceeded,
+        postMessage: (rootAgent, input) => this.postMessage(rootAgent, input),
+        now
+      });
+    } finally {
+      this.watchdogRunning = false;
+    }
+  }
+  dispose() {
+    if (this.ownsHooks) this.hooks.dispose();
+  }
+};
+
+// src/modules/store-board/store.ts
+import { pluginRecordOf as pluginRecordOf3 } from "@deepseek-ai/dsh-session-store";
+
+// src/modules/store-board/state-projection.ts
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
+function applyMetricsDelta(metrics, delta) {
+  if (delta === void 0) return metrics;
+  return {
+    ...metrics,
+    turnsUsed: Math.max(0, metrics.turnsUsed + (delta.turnsUsed ?? 0)),
+    boostEscalations: Math.max(0, metrics.boostEscalations + (delta.boostEscalations ?? 0)),
+    failovers: Math.max(0, metrics.failovers + (delta.failovers ?? 0)),
+    stallNudges: Math.max(0, metrics.stallNudges + (delta.stallNudges ?? 0))
+  };
+}
+function applyMemberPatchFields(member, patch, ts) {
+  const next = {
+    ...member,
+    ...patch.state !== void 0 ? { state: patch.state } : {},
+    ...patch.tier !== void 0 ? { tier: patch.tier } : {},
+    ...patch.model !== void 0 ? { model: patch.model } : {},
+    ...patch.boostEffective !== void 0 ? { boostEffective: patch.boostEffective } : {},
+    ...patch.agentRuntime !== void 0 ? { agentRuntime: patch.agentRuntime } : {},
+    ...patch.agentEnv !== void 0 ? { agentEnv: patch.agentEnv } : {},
+    ...patch.externalSessionId !== void 0 ? { externalSessionId: patch.externalSessionId } : {},
+    ...patch.routeProvider !== void 0 ? { routeProvider: patch.routeProvider } : {},
+    ...patch.routeModel !== void 0 ? { routeModel: patch.routeModel } : {},
+    ...patch.stickyRouteKey !== void 0 && patch.stickyRouteKey !== "" ? { stickyRouteKey: patch.stickyRouteKey } : {},
+    ...patch.contextMode !== void 0 ? { contextMode: patch.contextMode } : {},
+    ...patch.wakeMode !== void 0 ? { wakeMode: patch.wakeMode } : {},
+    ...patch.waitSince !== void 0 ? { waitSince: patch.waitSince } : {},
+    ...patch.lastPostedSeq !== void 0 ? { lastPostedSeq: patch.lastPostedSeq } : {},
+    ...patch.landed !== void 0 ? { landed: patch.landed } : {},
+    ...patch.lastLandId !== void 0 ? { lastLandId: patch.lastLandId } : {},
+    ...patch.killReason !== void 0 ? { killReason: patch.killReason } : {},
+    ...patch.ownedPaths !== void 0 ? { ownedPaths: [...patch.ownedPaths] } : {},
+    ...patch.workspaceMode !== void 0 ? { workspaceMode: patch.workspaceMode } : {},
+    ...patch.workspacePath !== void 0 ? { workspacePath: patch.workspacePath } : {},
+    ...patch.baseSha !== void 0 ? { baseSha: patch.baseSha } : {},
+    updatedAt: ts
+  };
+  if (patch.stickyRouteKey === "") {
+    const { stickyRouteKey: _cleared, ...withoutSticky } = next;
+    return withoutSticky;
+  }
+  return next;
+}
+function markRollbackInEntries(entries, landId, ts) {
+  if (!entries || entries.length === 0) return { next: entries ? [...entries] : void 0, changed: false };
+  let changed = false;
+  const next = entries.map((e) => {
+    if (e.landId !== landId || e.rolledBack === true) return e;
+    changed = true;
+    return { ...e, rolledBack: true, rolledBackAt: ts };
+  });
+  return { next, changed };
+}
+var swarmProjectionStateSchema = swarmStateViewSchema.nullable();
+function applySwarmDelta(state, delta) {
+  if (state === null || state.handoffId !== delta.handoffId) {
+    if (delta.op !== "status") return state;
+    return {
+      handoffId: delta.handoffId,
+      status: delta.status,
+      mode: delta.mode ?? "swarm",
+      title: delta.title ?? "",
+      objective: delta.objective ?? "",
+      members: [],
+      plan: [],
+      boardHeadSeq: 0,
+      truncatedBeforeSeq: 0,
+      board: [],
+      metrics: { turnsUsed: 0, boostEscalations: 0, failovers: 0, stallNudges: 0 },
+      updatedAt: delta.ts
+    };
+  }
+  const nextUpdatedAt = Math.max(state.updatedAt, delta.ts);
+  switch (delta.op) {
+    case "status":
+      return {
+        ...state,
+        status: delta.status,
+        ...delta.mode !== void 0 ? { mode: delta.mode } : {},
+        ...delta.title !== void 0 ? { title: delta.title } : {},
+        ...delta.objective !== void 0 ? { objective: delta.objective } : {},
+        updatedAt: nextUpdatedAt
+      };
+    case "member_upsert": {
+      const targetName = delta.member.name.toLowerCase();
+      const idx = state.members.findIndex((m) => m.name.toLowerCase() === targetName);
+      const nextMembers = idx === -1 ? [...state.members, delta.member] : state.members.map((m, i) => i === idx ? delta.member : m);
+      return {
+        ...state,
+        members: nextMembers,
+        metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
+        updatedAt: nextUpdatedAt
+      };
+    }
+    case "member_patch": {
+      const targetName = delta.name.toLowerCase();
+      const idx = state.members.findIndex((m) => m.name.toLowerCase() === targetName);
+      if (idx === -1) {
+        if (delta.metricsDelta === void 0) return state;
+        return {
+          ...state,
+          metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
+          updatedAt: nextUpdatedAt
+        };
+      }
+      const nextMembers = state.members.map(
+        (m, i) => i === idx ? applyMemberPatchFields(m, delta.patch, delta.ts) : m
+      );
+      return {
+        ...state,
+        members: nextMembers,
+        metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
+        updatedAt: nextUpdatedAt
+      };
+    }
+    case "plan_upsert":
+      return {
+        ...state,
+        plan: mergePlanTasks(state.plan, delta.items, delta.replaceAll === true),
+        updatedAt: nextUpdatedAt
+      };
+    case "land_record": {
+      const entry = delta.entry;
+      const targetName = entry.member.toLowerCase();
+      const prevHistory = state.landHistory ?? [];
+      const nextHistory = [...prevHistory, entry];
+      const nextMembers = state.members.map((m) => {
+        if (m.name.toLowerCase() !== targetName) return m;
+        return {
+          ...m,
+          landed: true,
+          lastLandId: entry.landId,
+          landHistory: [...m.landHistory ?? [], entry],
+          updatedAt: delta.ts
+        };
+      });
+      return {
+        ...state,
+        members: nextMembers,
+        landHistory: nextHistory,
+        updatedAt: nextUpdatedAt
+      };
+    }
+    case "land_rollback": {
+      const histResult = markRollbackInEntries(state.landHistory, delta.landId, delta.ts);
+      const targetName = delta.member?.toLowerCase();
+      let anyMemberChanged = false;
+      const nextMembers = state.members.map((m) => {
+        const ownsEntry = targetName !== void 0 && m.name.toLowerCase() === targetName || (m.landHistory?.some((e) => e.landId === delta.landId) ?? false);
+        if (!ownsEntry) return m;
+        const memberHist = markRollbackInEntries(m.landHistory, delta.landId, delta.ts);
+        const remaining = (memberHist.next ?? []).filter((e) => e.rolledBack !== true);
+        const nextLanded = remaining.length > 0;
+        const nextLastLandId = remaining.length > 0 ? remaining[remaining.length - 1].landId : void 0;
+        const landedChanged = m.landed !== nextLanded || m.lastLandId !== nextLastLandId;
+        if (!memberHist.changed && !landedChanged) return m;
+        anyMemberChanged = true;
+        const updated = {
+          ...m,
+          landed: nextLanded,
+          ...memberHist.next !== void 0 ? { landHistory: memberHist.next } : {},
+          updatedAt: delta.ts
+        };
+        if (nextLastLandId !== void 0) updated.lastLandId = nextLastLandId;
+        else delete updated.lastLandId;
+        return updated;
+      });
+      if (!histResult.changed && !anyMemberChanged) return state;
+      return {
+        ...state,
+        members: nextMembers,
+        ...histResult.next !== void 0 ? { landHistory: histResult.next } : {},
+        updatedAt: nextUpdatedAt
+      };
+    }
+    case "metrics_sync": {
+      const nextMetrics = {
+        ...applyMetricsDelta(state.metrics, delta.metricsDelta),
+        ...delta.tokenUsage !== void 0 ? { tokenUsage: delta.tokenUsage } : {},
+        ...delta.cacheHitRate !== void 0 ? { cacheHitRate: delta.cacheHitRate } : {},
+        ...delta.boostShare !== void 0 ? { boostShare: delta.boostShare } : {},
+        ...delta.budgetPct !== void 0 ? { budgetPct: delta.budgetPct } : {}
+      };
+      return {
+        ...state,
+        metrics: nextMetrics,
+        updatedAt: nextUpdatedAt
+      };
+    }
+    case "awaiting_human":
+      return {
+        ...state,
+        awaitingHuman: delta.awaitingHuman,
+        updatedAt: nextUpdatedAt
+      };
+  }
+}
+function applySwarmEvent(state, event) {
+  const record = pluginRecordOf(event);
+  if (record === void 0) return state;
+  if (record.type === ROSTER_RECORD_TYPE) {
+    const parsed = rosterSnapshotRecordSchema.safeParse(record.data);
+    if (!parsed.success) return state;
+    const snap = parsed.data;
+    const sameHandoff = state !== null && state.handoffId === snap.handoffId;
+    const landHistory = snap.landHistory ?? (sameHandoff ? state.landHistory : void 0);
+    const awaitingHuman = snap.awaitingHuman !== void 0 ? snap.awaitingHuman : sameHandoff ? state.awaitingHuman : void 0;
+    return {
+      handoffId: snap.handoffId,
+      status: snap.status,
+      mode: snap.mode,
+      title: snap.title,
+      objective: snap.objective,
+      members: snap.members,
+      plan: snap.plan,
+      boardHeadSeq: sameHandoff ? state.boardHeadSeq : 0,
+      truncatedBeforeSeq: sameHandoff ? state.truncatedBeforeSeq : 0,
+      board: sameHandoff ? state.board : [],
+      metrics: snap.metrics,
+      ...landHistory !== void 0 ? { landHistory } : {},
+      ...awaitingHuman !== void 0 ? { awaitingHuman } : {},
+      updatedAt: snap.updatedAt
+    };
+  }
+  if (record.type === DELTA_RECORD_TYPE) {
+    const parsed = swarmDeltaRecordSchema.safeParse(record.data);
+    if (!parsed.success) return state;
+    return applySwarmDelta(state, parsed.data);
+  }
+  if (record.type === BOARD_RECORD_TYPE) {
+    const parsed = boardRecordSchema.safeParse(record.data);
+    if (!parsed.success) return state;
+    const post = parsed.data;
+    if (state === null || state.handoffId !== post.handoffId) {
+      return {
+        handoffId: post.handoffId,
+        status: "active",
+        mode: "swarm",
+        title: "",
+        objective: "",
+        members: [],
+        plan: [],
+        boardHeadSeq: post.seq,
+        truncatedBeforeSeq: 0,
+        board: [post],
+        metrics: { turnsUsed: 0, boostEscalations: 0, failovers: 0, stallNudges: 0 },
+        updatedAt: post.ts
+      };
+    }
+    const nextBoard = state.board.length >= BOARD_WIRE_LIMIT ? [...state.board.slice(state.board.length - BOARD_WIRE_LIMIT + 1), post] : [...state.board, post];
+    const truncatedBeforeSeq = nextBoard.length > 0 && nextBoard[0].seq > 1 ? nextBoard[0].seq : state.truncatedBeforeSeq;
+    return {
+      ...state,
+      boardHeadSeq: Math.max(state.boardHeadSeq, post.seq),
+      truncatedBeforeSeq,
+      board: nextBoard,
+      updatedAt: Math.max(state.updatedAt, post.ts)
+    };
+  }
+  return state;
+}
+var swarmProjectionDefinition = {
+  key: PROJECTION_KEY,
+  stateVersion: 2,
+  stateSchema: swarmProjectionStateSchema,
+  init: () => null,
+  apply: applySwarmEvent,
+  wire: {
+    summary: false,
+    viewSchema: swarmProjectionStateSchema,
+    view: (state) => state
+  }
+};
+
+// src/modules/store-board/summary-projection.ts
+import { pluginRecordOf as pluginRecordOf2 } from "@deepseek-ai/dsh-session-store";
+import { z as z4 } from "zod";
+var summaryMemberMetaSchema = z4.object({
+  role: memberRoleSchema,
+  state: memberStateSchema,
+  workspaceMode: workspaceModeSchema,
+  landed: z4.boolean(),
+  activeLandIds: z4.array(z4.string())
+});
+var swarmSummaryInternalSchema = z4.object({
+  handoffId: z4.string().min(1),
+  status: handoffStatusSchema,
+  mode: handoffModeSchema,
+  title: z4.string(),
+  members: z4.record(z4.string(), summaryMemberMetaSchema),
+  plan: z4.record(z4.string(), taskStatusSchema),
+  awaitingHuman: awaitingHumanSchema.nullable(),
+  tokenTotals: tokenTotalsSchema,
+  budgetPct: z4.number().nonnegative(),
+  updatedAt: z4.number(),
+  view: swarmSummaryViewSchema
+}).nullable();
+function buildSummaryViewFromInternal(handoffId, status, mode, title, members, plan, awaitingHuman, tokenTotals, budgetPct, updatedAt) {
+  let activeCount = 0;
+  let waitingCount = 0;
+  let unlandedCount = 0;
+  for (const m of Object.values(members)) {
+    if (m.state === "killed") continue;
+    if (m.state === "working") activeCount += 1;
+    else if (m.state === "waiting") waitingCount += 1;
+    if (m.role !== "coordinator" && m.workspaceMode === "tree" && !m.landed) {
+      unlandedCount += 1;
+    }
+  }
+  let blockedCount = 0;
+  let doneTasks = 0;
+  const planValues = Object.values(plan);
+  for (const st of planValues) {
+    if (st === "blocked") blockedCount += 1;
+    if (st === "done") doneTasks += 1;
+  }
+  return {
+    handoffId,
+    status,
+    mode,
+    title,
+    activeCount,
+    waitingCount,
+    blockedCount,
+    unlandedCount,
+    doneTasks,
+    totalTasks: planValues.length,
+    awaitingHuman,
+    tokenTotals,
+    budgetPct,
+    updatedAt
+  };
+}
+function applySwarmSummaryEvent(state, event) {
+  const record = pluginRecordOf2(event);
+  if (record === void 0) return state;
+  if (record.type === ROSTER_RECORD_TYPE) {
+    const parsed = rosterSnapshotRecordSchema.safeParse(record.data);
+    if (!parsed.success) return state;
+    const snap = parsed.data;
+    const sameHandoff = state !== null && state.handoffId === snap.handoffId;
+    const members = {};
+    for (const m of snap.members) {
+      members[m.name.toLowerCase()] = {
+        role: m.role,
+        state: m.state,
+        workspaceMode: m.workspaceMode,
+        landed: m.landed === true,
+        activeLandIds: (m.landHistory ?? []).filter((e) => e.rolledBack !== true).map((e) => e.landId)
+      };
+    }
+    const plan = {};
+    for (const t of snap.plan) plan[t.id] = t.status;
+    const awaitingHuman = snap.awaitingHuman !== void 0 ? snap.awaitingHuman : sameHandoff ? state.awaitingHuman : null;
+    const tokenTotals = snap.metrics.tokenUsage ?? (sameHandoff ? state.tokenTotals : { ...EMPTY_TOKEN_TOTALS });
+    const budgetPct = snap.metrics.budgetPct ?? (sameHandoff ? state.budgetPct : 0);
+    const view = buildSummaryViewFromInternal(
+      snap.handoffId,
+      snap.status,
+      snap.mode,
+      snap.title,
+      members,
+      plan,
+      awaitingHuman,
+      tokenTotals,
+      budgetPct,
+      snap.updatedAt
+    );
+    return {
+      handoffId: snap.handoffId,
+      status: snap.status,
+      mode: snap.mode,
+      title: snap.title,
+      members,
+      plan,
+      awaitingHuman,
+      tokenTotals,
+      budgetPct,
+      updatedAt: snap.updatedAt,
+      view
+    };
+  }
+  if (record.type === DELTA_RECORD_TYPE) {
+    const parsed = swarmDeltaRecordSchema.safeParse(record.data);
+    if (!parsed.success) return state;
+    const delta = parsed.data;
+    if (state === null || state.handoffId !== delta.handoffId) {
+      if (delta.op !== "status") return state;
+      const mode2 = delta.mode ?? "swarm";
+      const title2 = delta.title ?? "";
+      const tokenTotals2 = { ...EMPTY_TOKEN_TOTALS };
+      const view2 = buildSummaryViewFromInternal(
+        delta.handoffId,
+        delta.status,
+        mode2,
+        title2,
+        {},
+        {},
+        null,
+        tokenTotals2,
+        0,
+        delta.ts
+      );
+      return {
+        handoffId: delta.handoffId,
+        status: delta.status,
+        mode: mode2,
+        title: title2,
+        members: {},
+        plan: {},
+        awaitingHuman: null,
+        tokenTotals: tokenTotals2,
+        budgetPct: 0,
+        updatedAt: delta.ts,
+        view: view2
+      };
+    }
+    let status = state.status;
+    let mode = state.mode;
+    let title = state.title;
+    let members = state.members;
+    let plan = state.plan;
+    let awaitingHuman = state.awaitingHuman;
+    let tokenTotals = state.tokenTotals;
+    let budgetPct = state.budgetPct;
+    const updatedAt = Math.max(state.updatedAt, delta.ts);
+    switch (delta.op) {
+      case "status":
+        status = delta.status;
+        if (delta.mode !== void 0) mode = delta.mode;
+        if (delta.title !== void 0) title = delta.title;
+        break;
+      case "member_upsert": {
+        const key = delta.member.name.toLowerCase();
+        members = {
+          ...members,
+          [key]: {
+            role: delta.member.role,
+            state: delta.member.state,
+            workspaceMode: delta.member.workspaceMode,
+            landed: delta.member.landed === true,
+            activeLandIds: (delta.member.landHistory ?? []).filter((e) => e.rolledBack !== true).map((e) => e.landId)
+          }
+        };
+        break;
+      }
+      case "member_patch": {
+        const key = delta.name.toLowerCase();
+        const prev = members[key];
+        if (prev === void 0) return state;
+        const nextState = delta.patch.state ?? prev.state;
+        const nextMode = delta.patch.workspaceMode ?? prev.workspaceMode;
+        const nextLanded = delta.patch.landed ?? prev.landed;
+        if (nextState === prev.state && nextMode === prev.workspaceMode && nextLanded === prev.landed) {
+          return state;
+        }
+        members = { ...members, [key]: { ...prev, state: nextState, workspaceMode: nextMode, landed: nextLanded } };
+        break;
+      }
+      case "plan_upsert": {
+        if (delta.replaceAll === true) {
+          const nextPlan = {};
+          for (const item of delta.items) nextPlan[item.id] = item.status;
+          plan = nextPlan;
+        } else {
+          let changed = false;
+          const nextPlan = { ...plan };
+          for (const item of delta.items) {
+            if (nextPlan[item.id] !== item.status) {
+              nextPlan[item.id] = item.status;
+              changed = true;
+            }
+          }
+          if (!changed) return state;
+          plan = nextPlan;
+        }
+        break;
+      }
+      case "land_record": {
+        const key = delta.entry.member.toLowerCase();
+        const prev = members[key];
+        if (prev === void 0) return state;
+        members = {
+          ...members,
+          [key]: { ...prev, landed: true, activeLandIds: [...prev.activeLandIds, delta.entry.landId] }
+        };
+        break;
+      }
+      case "land_rollback": {
+        const nextMembers = { ...members };
+        let changed = false;
+        for (const [key, prev] of Object.entries(members)) {
+          if (!prev.activeLandIds.includes(delta.landId) && key !== delta.member?.toLowerCase()) continue;
+          const remaining = prev.activeLandIds.filter((id) => id !== delta.landId);
+          const nextLanded = remaining.length > 0;
+          if (remaining.length === prev.activeLandIds.length && nextLanded === prev.landed) continue;
+          nextMembers[key] = { ...prev, landed: nextLanded, activeLandIds: remaining };
+          changed = true;
+        }
+        if (!changed) return state;
+        members = nextMembers;
+        break;
+      }
+      case "metrics_sync":
+        if (delta.tokenUsage === void 0 && delta.budgetPct === void 0) return state;
+        if (delta.tokenUsage !== void 0) tokenTotals = delta.tokenUsage;
+        if (delta.budgetPct !== void 0) budgetPct = delta.budgetPct;
+        break;
+      case "awaiting_human":
+        awaitingHuman = delta.awaitingHuman;
+        break;
+    }
+    const view = buildSummaryViewFromInternal(
+      state.handoffId,
+      status,
+      mode,
+      title,
+      members,
+      plan,
+      awaitingHuman,
+      tokenTotals,
+      budgetPct,
+      updatedAt
+    );
+    return {
+      handoffId: state.handoffId,
+      status,
+      mode,
+      title,
+      members,
+      plan,
+      awaitingHuman,
+      tokenTotals,
+      budgetPct,
+      updatedAt,
+      view
+    };
+  }
+  return state;
+}
+var swarmSummaryProjectionDefinition = {
+  key: SUMMARY_PROJECTION_KEY,
+  stateVersion: 1,
+  stateSchema: swarmSummaryInternalSchema,
+  init: () => null,
+  apply: applySwarmSummaryEvent,
+  wire: {
+    summary: true,
+    viewSchema: swarmSummaryViewSchema.nullable(),
+    view: (state) => state?.view ?? null
+  }
+};
+
+// src/modules/store-board/store.ts
+function normalizeDoubleEscapedNewlines(text) {
+  if (!text.includes("\\n") || text.includes("\n")) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const fence = "`".repeat(tickLen);
+      let search = i + tickLen;
+      let close = -1;
+      while (search < text.length) {
+        const hit = text.indexOf(fence, search);
+        if (hit === -1) break;
+        const prevTick = hit > 0 && text[hit - 1] === "`";
+        const nextTick = hit + tickLen < text.length && text[hit + tickLen] === "`";
+        if (!prevTick && !nextTick) {
+          close = hit;
+          break;
+        }
+        search = hit + 1;
+      }
+      if (close !== -1) {
+        out += text.slice(i, close + tickLen);
+        i = close + tickLen;
+      } else {
+        out += fence;
+        i += tickLen;
+      }
+      continue;
+    }
+    if (text[i] === "\\") {
+      let bs = 1;
+      while (i + bs < text.length && text[i + bs] === "\\") bs += 1;
+      if (bs % 2 === 1 && text[i + bs] === "n") {
+        out += "\\".repeat(bs - 1) + "\n";
+        i += bs + 1;
+      } else {
+        out += "\\".repeat(bs);
+        i += bs;
+      }
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+var SwarmStore = class {
+  constructor(ctx, events) {
+    this.ctx = ctx;
+    this.events = events;
+  }
+  handle;
+  summaryHandle;
+  async init() {
+    if (this.handle !== void 0) return this.handle;
+    this.handle = await this.ctx.sessionProjections.register(swarmProjectionDefinition);
+    this.summaryHandle = await this.ctx.sessionProjections.register(swarmSummaryProjectionDefinition);
+    return this.handle;
+  }
+  async dispose() {
+    const h = this.handle;
+    const sh = this.summaryHandle;
+    this.handle = void 0;
+    this.summaryHandle = void 0;
+    if (sh !== void 0) await sh.dispose();
+    if (h !== void 0) await h.dispose();
+  }
+  isReady() {
+    return this.handle !== void 0;
+  }
+  getState(session) {
+    if (this.handle === void 0) {
+      throw new Error("dsh-swarm: SwarmStore.init() must be called before getState()");
+    }
+    return this.handle.stateOf(session);
+  }
+  getSummaryView(session, overrides) {
+    if (this.handle === void 0) {
+      throw new Error("dsh-swarm: SwarmStore.init() must be called before getSummaryView()");
+    }
+    const base = this.summaryHandle?.stateOf(session)?.view ?? null;
+    if (base !== null) {
+      if (overrides === void 0) return base;
+      return {
+        ...base,
+        awaitingHuman: overrides.awaitingHuman !== void 0 ? overrides.awaitingHuman : base.awaitingHuman,
+        tokenTotals: overrides.tokenTotals ?? base.tokenTotals,
+        budgetPct: overrides.budgetPct ?? base.budgetPct
+      };
+    }
+    const full = this.handle.stateOf(session);
+    return full !== null ? computeSwarmSummaryView(full, overrides) : null;
+  }
+  appendBoardPost(session, input) {
+    const current = this.getState(session);
+    const nextSeq = input.seq ?? (current?.handoffId === input.handoffId ? current.boardHeadSeq : 0) + 1;
+    return writeBoardRecord(session, {
+      ...input,
+      text: normalizeDoubleEscapedNewlines(input.text),
+      seq: nextSeq
+    }).record;
+  }
+  saveRoster(session, input) {
+    const record = writeRosterSnapshot(session, input).record;
+    this.events?.emit("handoff:started", {
+      sessionId: session.id,
+      handoffId: record.handoffId,
+      mode: record.mode,
+      objective: record.objective,
+      ts: record.updatedAt
+    });
+    return record;
+  }
+  appendDelta(session, delta) {
+    return writeDeltaRecord(session, delta).record;
+  }
+  updateStatus(session, handoffId, status, extra, ts = Date.now()) {
+    const delta = this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "status",
+      status,
+      ...extra?.mode !== void 0 ? { mode: extra.mode } : {},
+      ...extra?.title !== void 0 ? { title: extra.title } : {},
+      ...extra?.objective !== void 0 ? { objective: extra.objective } : {},
+      ts
+    });
+    this.events?.emit("handoff:status", { sessionId: session.id, handoffId, status, ts });
+    return delta;
+  }
+  upsertMember(session, handoffId, member, metricsDelta, ts = Date.now()) {
+    const delta = this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "member_upsert",
+      member,
+      ...metricsDelta !== void 0 ? { metricsDelta } : {},
+      ts
+    });
+    this.events?.emit("member:added", { sessionId: session.id, handoffId, member, ts });
+    return delta;
+  }
+  patchMember(session, handoffId, name2, patch, metricsDelta, ts = Date.now()) {
+    const lower = name2.toLowerCase();
+    const delta = this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "member_patch",
+      name: lower,
+      patch,
+      ...metricsDelta !== void 0 ? { metricsDelta } : {},
+      ts
+    });
+    if (patch.state === "killed") {
+      this.events?.emit("member:killed", {
+        sessionId: session.id,
+        handoffId,
+        name: lower,
+        reason: patch.killReason,
+        ts
+      });
+    } else {
+      this.events?.emit("member:updated", { sessionId: session.id, handoffId, name: lower, patch, ts });
+    }
+    return delta;
+  }
+  upsertPlan(session, handoffId, items, replaceAll = false, ts = Date.now()) {
+    const delta = this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "plan_upsert",
+      items: [...items],
+      ...replaceAll ? { replaceAll: true } : {},
+      ts
+    });
+    const state = this.getState(session);
+    if (state !== null) {
+      this.events?.emit("plan:updated", { sessionId: session.id, handoffId, plan: state.plan, ts });
+    }
+    return delta;
+  }
+  recordLand(session, handoffId, entry, ts = Date.now()) {
+    return this.appendDelta(session, { v: 1, handoffId, op: "land_record", entry, ts });
+  }
+  recordRollback(session, handoffId, landId, member, ts = Date.now()) {
+    return this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "land_rollback",
+      landId,
+      ...member !== void 0 ? { member: member.toLowerCase() } : {},
+      ts
+    });
+  }
+  syncMetrics(session, handoffId, payload, ts = Date.now()) {
+    return this.appendDelta(session, {
+      v: 1,
+      handoffId,
+      op: "metrics_sync",
+      ...payload.metricsDelta !== void 0 ? { metricsDelta: payload.metricsDelta } : {},
+      ...payload.tokenUsage !== void 0 ? { tokenUsage: payload.tokenUsage } : {},
+      ...payload.cacheHitRate !== void 0 ? { cacheHitRate: payload.cacheHitRate } : {},
+      ...payload.boostShare !== void 0 ? { boostShare: payload.boostShare } : {},
+      ...payload.budgetPct !== void 0 ? { budgetPct: payload.budgetPct } : {},
+      ts
+    });
+  }
+  setAwaitingHuman(session, handoffId, awaitingHuman, ts = Date.now()) {
+    const delta = this.appendDelta(session, { v: 1, handoffId, op: "awaiting_human", awaitingHuman, ts });
+    this.events?.emit("human:awaiting", { sessionId: session.id, awaiting: awaitingHuman, ts });
+    return delta;
+  }
+  recordTaskFailure(session, taskId, now = Date.now()) {
+    const state = this.getState(session);
+    if (state === null) return { task: void 0, shouldEscalateBoost: false };
+    const result = applyTaskFailureAttempt(state.plan, taskId, now);
+    if (result.task === void 0) return { task: void 0, shouldEscalateBoost: false };
+    this.upsertPlan(session, state.handoffId, [result.task], false, now);
+    return { task: result.task, shouldEscalateBoost: result.shouldEscalateBoost };
+  }
+  reconcileAfterRestart(session, liveMemberNames = /* @__PURE__ */ new Set()) {
+    const state = this.getState(session);
+    if (state === null) {
+      return { recovered: false, state: null, stoppedMembers: [] };
+    }
+    const now = Date.now();
+    const stoppedMembers = [];
+    for (const member of state.members) {
+      if (member.state === "killed") continue;
+      if (member.role === "coordinator") {
+        if (member.state === "working") {
+          this.patchMember(session, state.handoffId, member.name, { state: "waiting" }, void 0, now);
+        }
+        continue;
+      }
+      if (liveMemberNames.has(member.name)) continue;
+      if (member.state === "working" || member.state === "waiting") {
+        this.patchMember(session, state.handoffId, member.name, { state: "stopped" }, void 0, now);
+        stoppedMembers.push({ ...member, state: "stopped", updatedAt: now });
+      }
+    }
+    const updatedState = this.getState(session);
+    return {
+      recovered: updatedState !== null && (updatedState.status === "active" || updatedState.status === "paused"),
+      state: updatedState,
+      stoppedMembers
+    };
+  }
+  async readAllBoardPosts(session, handoffId) {
+    const state = this.getState(session);
+    const targetHandoff = handoffId ?? state?.handoffId;
+    if (!targetHandoff) return [];
+    if (state !== null && state.handoffId === targetHandoff && state.truncatedBeforeSeq === 0) {
+      return [...state.board];
+    }
+    const events = await session.readEvents();
+    const posts = [];
+    for (const event of events) {
+      const rec = pluginRecordOf3(event);
+      if (rec?.type !== BOARD_RECORD_TYPE) continue;
+      const parsed = boardRecordSchema.safeParse(rec.data);
+      if (parsed.success && parsed.data.handoffId === targetHandoff) {
+        posts.push(parsed.data);
+      }
+    }
+    return posts;
+  }
+  async getBoardPage(session, beforeSeq, limit = 50) {
+    const safeLimit = typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : 50;
+    const capped = Math.max(1, Math.min(safeLimit, 200));
+    const safeBeforeSeq = typeof beforeSeq === "number" && Number.isFinite(beforeSeq) ? beforeSeq : void 0;
+    const all = await this.readAllBoardPosts(session);
+    const filtered = safeBeforeSeq !== void 0 ? all.filter((p) => p.seq < safeBeforeSeq) : all;
+    const start = Math.max(0, filtered.length - capped);
+    return { posts: filtered.slice(start), hasMore: start > 0 };
+  }
+};
+
+// src/modules/store-board/index.ts
+var STORE_TOKEN = createServiceToken("swarm.store");
+var BOARD_TOKEN = createServiceToken("swarm.board");
+var UNBOUND_SESSION_PORT = {
+  registerRoot: () => {
+  },
+  unregisterRoot: () => {
+  },
+  dispatchMessage: async () => "queued",
+  steerMember: async () => "queued",
+  recordFailureAndEscalateIfNeeded: async () => ({ escalated: false, attempts: 0 }),
+  resetMemberFailureCount: () => {
+  },
+  pauseAllForRoot: async () => {
+  },
+  getLiveWorker: () => void 0
+};
+function createStoreBoardModule() {
+  let store;
+  let board;
+  return {
+    id: "store-board",
+    dependsOn: [],
+    description: "Durable JSONL store, dual projections (dshSwarm + dshSwarmSummary), public board runtime, stop-gate, and 2-tier watchdog.",
+    async setup(kctx) {
+      store = new SwarmStore(kctx.ctx, kctx.events);
+      await store.init();
+      board = new SwarmBoardRuntime(
+        kctx.ctx,
+        store,
+        UNBOUND_SESSION_PORT,
+        () => kctx.getConfig(),
+        void 0,
+        { hooks: kctx.hooks, events: kctx.events }
+      );
+      kctx.provide(STORE_TOKEN, store);
+      kctx.provide(BOARD_TOKEN, board);
+      kctx.onDispose(async () => {
+        board?.dispose();
+        board = void 0;
+        if (store !== void 0) {
+          await store.dispose();
+          store = void 0;
+        }
+      });
+    }
+  };
 }
 
 // src/modules/telemetry-sse/gates.ts
@@ -3324,6 +5125,633 @@ function createTelemetrySseModule(options = {}) {
   };
 }
 
+// src/modules/auto-dispatch/escalation.ts
+var ESCALATION_COOLDOWN_MS = 15 * 6e4;
+var EXTRA_TEST_CMD_RE = /\b(?:node\s+--test|npm\s+run\s+(?:test|build|typecheck|check|lint)|pnpm\s+(?:test|build|typecheck|check|lint))\b/i;
+var SHELL_TOOL_NAMES = /* @__PURE__ */ new Set(["bash", "pwsh", "run_command", "shell"]);
+function extractCommandString(args) {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return "";
+  const rec = args;
+  for (const key of ["command", "CommandLine", "cmd"]) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) return val.trim().slice(0, 160);
+  }
+  return "";
+}
+function isVerificationCommand(toolName, command) {
+  if (isLikelyTestToolCall(toolName, command)) return true;
+  return SHELL_TOOL_NAMES.has(toolName.toLowerCase()) && EXTRA_TEST_CMD_RE.test(command);
+}
+function readContextTokensFromUsage(usage) {
+  if (typeof usage !== "object" || usage === null || Array.isArray(usage)) return void 0;
+  const u = usage;
+  const input = typeof u.inputTokens === "number" && Number.isFinite(u.inputTokens) ? Math.max(0, Math.trunc(u.inputTokens)) : void 0;
+  if (input === void 0) return void 0;
+  const cacheRead = typeof u.cacheReadTokens === "number" && Number.isFinite(u.cacheReadTokens) ? Math.max(0, Math.trunc(u.cacheReadTokens)) : 0;
+  const cacheWrite = typeof u.cacheWriteTokens === "number" && Number.isFinite(u.cacheWriteTokens) ? Math.max(0, Math.trunc(u.cacheWriteTokens)) : 0;
+  return input + cacheRead + cacheWrite;
+}
+var AutoEscalationMonitor = class {
+  constructor(options) {
+    this.options = options;
+    this.now = options.now ?? (() => Date.now());
+    this.install();
+  }
+  disposers = [];
+  failCounts = /* @__PURE__ */ new Map();
+  lastFiredAt = /* @__PURE__ */ new Map();
+  now;
+  cooldownKey(sessionId, trigger) {
+    return `${sessionId}::${trigger}`;
+  }
+  canFire(sessionId, trigger, ts) {
+    const prev = this.lastFiredAt.get(this.cooldownKey(sessionId, trigger));
+    if (prev !== void 0 && ts - prev < ESCALATION_COOLDOWN_MS) return false;
+    return true;
+  }
+  emitSignal(signal) {
+    this.lastFiredAt.set(this.cooldownKey(signal.sessionId, signal.trigger), signal.triggeredAt);
+    this.options.onSignal(signal);
+  }
+  isEligibleSession(sessionId, origin) {
+    if (origin === "side" || origin === "subagent") return false;
+    const cfg = this.options.getConfig();
+    if (!cfg.escalationEnabled || cfg.mode === "off") return false;
+    if (this.options.isSwarmActive(sessionId)) return false;
+    return true;
+  }
+  install() {
+    this.disposers.push(
+      this.options.hooks.on("session/event", (session, event) => {
+        if (event.type !== "assistant/message") return;
+        if (!this.isEligibleSession(session.id, session.header.origin)) return;
+        const ctxTokens = readContextTokensFromUsage(event.data.usage);
+        if (ctxTokens === void 0) return;
+        const cfg = this.options.getConfig();
+        const ts = this.now();
+        if (ctxTokens >= cfg.escalationContextTokens && this.canFire(session.id, "context_bloat", ts)) {
+          this.emitSignal({
+            sessionId: session.id,
+            trigger: "context_bloat",
+            reason: `单代理当前请求上下文已达 ${ctxTokens.toLocaleString("en-US")} tokens（阈值 ${cfg.escalationContextTokens.toLocaleString("en-US")}），建议切换 Swarm 隔离工作树降低上下文污染。`,
+            contextTokens: ctxTokens,
+            recommendedMode: "teamwork",
+            recommendedWorkers: 3,
+            suggestedCommand: "/handoff --team 继续完成当前任务并隔离验证",
+            triggeredAt: ts
+          });
+        }
+      }, { phase: "telemetry", scope: this.options.scope, label: "auto-dispatch:session-tokens" })
+    );
+    this.disposers.push(
+      this.options.hooks.on("tools/result", (exec, result) => {
+        const agent = exec.agent;
+        if (agent === void 0) return;
+        if (!this.isEligibleSession(agent.id, agent.session.header.origin)) return;
+        const command = extractCommandString(exec.arguments);
+        if (!isVerificationCommand(exec.name, command)) return;
+        const sig = `${exec.name.toLowerCase()}:${command.slice(0, 120)}`;
+        let map = this.failCounts.get(agent.id);
+        if (!result.isError) {
+          map?.delete(sig);
+          if (map !== void 0 && map.size === 0) this.failCounts.delete(agent.id);
+          return;
+        }
+        if (map === void 0) {
+          map = /* @__PURE__ */ new Map();
+          this.failCounts.set(agent.id, map);
+        }
+        const count = (map.get(sig) ?? 0) + 1;
+        map.set(sig, count);
+        const cfg = this.options.getConfig();
+        const ts = this.now();
+        if (count >= cfg.escalationTestFailures && this.canFire(agent.id, "test_oscillation", ts)) {
+          this.emitSignal({
+            sessionId: agent.id,
+            trigger: "test_oscillation",
+            reason: `验证命令连续失败 ${count} 次（\`${command.slice(0, 80)}\`），建议升级 Swarm 启动独立只读审查与隔离修复。`,
+            consecutiveTestFailures: count,
+            failingCommand: command.slice(0, 160),
+            recommendedMode: "boost",
+            recommendedWorkers: 2,
+            suggestedCommand: "/handoff --boost 独立排查并修复连续失败的验证命令",
+            triggeredAt: ts
+          });
+        }
+      }, { phase: "telemetry", scope: this.options.scope, label: "auto-dispatch:tool-result" })
+    );
+  }
+  clearSession(sessionId) {
+    this.failCounts.delete(sessionId);
+    this.lastFiredAt.delete(this.cooldownKey(sessionId, "context_bloat"));
+    this.lastFiredAt.delete(this.cooldownKey(sessionId, "test_oscillation"));
+  }
+  dispose() {
+    for (const d of this.disposers.reverse()) {
+      try {
+        d();
+      } catch {
+      }
+    }
+    this.disposers.length = 0;
+    this.failCounts.clear();
+    this.lastFiredAt.clear();
+  }
+};
+
+// src/modules/auto-dispatch/scorer.ts
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+var REPO_SCAN_CACHE_TTL_MS = 6e4;
+var REPO_SCAN_MAX_FILES = 250;
+var REPO_SCAN_MAX_DEPTH = 3;
+var SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", ".dsh-swarm", "dist", "lib", "build", "coverage", ".next", "target"]);
+var EXPLICIT_REFUSAL_RE = /(?:不要开蜂群|不用蜂群|别开蜂群|关闭蜂群|单代理|仅用单代理|no\s+swarm|don'?t\s+use\s+swarm|single\s+agent\s+only)/i;
+var MOD_VERB_RE = /(?:修改|实现|修复|新增|添加|重构|重写|拆分|构建|编写|优化|删除|移除|迁移|集成|落地|同步|更新|开发|部署|调试|完善|改造|审查|审计|排查|压测|fix|implement|add|refactor|build|write|create|update|migrate|integrate|remove|delete|rename|port|patch|optimize|debug|audit)/i;
+var QA_CUE_RE = /(?:是什么|为什么|怎么|如何|解释|介绍|总结一下|进度|状态|查看|看一下|含义|区别|explain|what\s+is|why\s+does|how\s+do|summarize|status|\?$|\？$)/i;
+var PARALLEL_RE = /(?:并行|并发|多代理|蜂群|拆成|分工|异构|(?<![A-Za-z0-9_-])(?:swarm|parallel|concurrent|multi-?agent|verifier|critic)(?![A-Za-z0-9_-])|claude\s*\+\s*codex|codex.*review)/i;
+var MULTI_MODULE_RE = /(?:多模块|多个文件|多个模块|各模块|前后端|全栈|端到端|三切片|四模块|切片|multiple\s+(?:files|modules)|across\s+\d+|full-?stack|end-?to-?end|frontend.*backend|api.*ui)/i;
+var FILE_REF_RE = /[\w./-]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|java|css|yml|yaml|json)\b/gi;
+var LIST_ITEM_RE = /(?:^|\n)\s*(?:\d+[.)、]|[-*]\s+)/g;
+var REFACTOR_ARCH_RE = /(?:重构|迁移|架构|refactor|migrate|architecture)/i;
+var SECURITY_AUDIT_RE = /(?:安全审计|漏洞|竞态|原型污染|盲审|隔离|回滚|工作树|回归|压测|security\s+audit|race\s+condition|prototype\s+pollution|isolation|rollback|regression|stress\s+test)/i;
+var INDEPENDENT_REVIEW_RE = /(?:独立审查|对抗|盲审|独立验收|(?<![A-Za-z0-9_-])(?:adversarial|blind\s+(?:review|audit)|critic|verifier)(?![A-Za-z0-9_-]))/i;
+var LAYER_PATTERNS = [
+  { label: "backend", re: /(?:后端|接口|服务|内核|协议|数据库|backend|api|server|kernel|protocol|schema|db)/i },
+  { label: "frontend", re: /(?:前端|界面|页面|样式|组件|抽屉|frontend|ui|css|component|drawer|dag)/i },
+  { label: "tests", re: /(?:单测|测试|回归|验收|e2e|test|vitest|jest|pytest|spec)/i },
+  { label: "docs", re: /(?:文档|说明|readme|docs|documentation|changelog)/i }
+];
+var repoSizeCache = /* @__PURE__ */ new Map();
+function countRepoFilesCached(cwd, now = Date.now()) {
+  const key = cwd.trim();
+  if (!key) return void 0;
+  const hit = repoSizeCache.get(key);
+  if (hit !== void 0 && now < hit.expiresAt) return hit.count;
+  let count = 0;
+  const queue = [{ dir: key, depth: 0 }];
+  try {
+    while (queue.length > 0 && count < REPO_SCAN_MAX_FILES) {
+      const current = queue.shift();
+      const entries = readdirSync(current.dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (current.depth < REPO_SCAN_MAX_DEPTH && !SKIP_DIRS.has(entry.name)) {
+            queue.push({ dir: join(current.dir, entry.name), depth: current.depth + 1 });
+          }
+        } else {
+          count += 1;
+          if (count >= REPO_SCAN_MAX_FILES) break;
+        }
+      }
+    }
+  } catch {
+    return void 0;
+  }
+  repoSizeCache.set(key, { count, expiresAt: now + REPO_SCAN_CACHE_TTL_MS });
+  if (repoSizeCache.size > 64) {
+    const oldest = repoSizeCache.keys().next().value;
+    if (oldest !== void 0) repoSizeCache.delete(oldest);
+  }
+  return count;
+}
+function clampScore(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+function uniqueFileMentions(prompt) {
+  const matches = prompt.match(FILE_REF_RE);
+  if (!matches) return 0;
+  return new Set(matches.map((m) => m.toLowerCase())).size;
+}
+function buildSavingsHint(verdict) {
+  if (verdict === "single") {
+    return "实测单代理在小型/单模块任务上更快更省（~104k–386k tok，谷价约 $0.01–$0.016）。";
+  }
+  return "预计多模块隔离与联合影子验证收益高于并行开销（注：Swarm 通常增加约 6–13× Token，谷价单次约 $0.05–$0.09）。";
+}
+function evaluateTaskForSwarm(input) {
+  const t0 = performance.now();
+  const now = Date.now();
+  const prompt = input.prompt.trim();
+  const mode = input.modeOverride ?? input.config?.autoDispatchMode ?? DEFAULT_SWARM_CONFIG.autoDispatchMode;
+  const threshold = clampScore(input.config?.autoDispatchThreshold ?? DEFAULT_AUTO_DISPATCH_THRESHOLD);
+  const finalize = (partial) => ({
+    score: clampScore(partial.score),
+    threshold,
+    verdict: partial.verdict,
+    shouldUseSwarm: partial.shouldUseSwarm,
+    reasons: partial.reasons,
+    recommendedMode: partial.recommendedMode,
+    recommendedWorkers: Math.max(2, Math.min(4, partial.recommendedWorkers)),
+    savingsHint: buildSavingsHint(partial.verdict),
+    ...partial.forced === true ? { forced: true } : {},
+    ...partial.downgradedFromHandoff === true ? { downgradedFromHandoff: true } : {},
+    evaluatedAt: now,
+    elapsedMs: Math.round(Math.max(0, performance.now() - t0) * 100) / 100
+  });
+  if (input.force === true) {
+    return finalize({
+      score: 100,
+      verdict: "auto_swarm",
+      shouldUseSwarm: true,
+      reasons: ["已显式指定强制启动 Swarm（--force）"],
+      recommendedMode: SECURITY_AUDIT_RE.test(prompt) ? "boost" : "teamwork",
+      recommendedWorkers: 3,
+      forced: true
+    });
+  }
+  if (prompt.length === 0) {
+    return finalize({ score: 0, verdict: "single", shouldUseSwarm: false, reasons: ["任务文本为空，保持单代理"], recommendedMode: "fast", recommendedWorkers: 2 });
+  }
+  if (EXPLICIT_REFUSAL_RE.test(prompt)) {
+    return finalize({ score: 0, verdict: "single", shouldUseSwarm: false, reasons: ["用户显式要求单代理执行（硬否决）"], recommendedMode: "fast", recommendedWorkers: 2 });
+  }
+  const hasParallel = PARALLEL_RE.test(prompt);
+  const hasModVerb = MOD_VERB_RE.test(prompt);
+  const hasQaCue = QA_CUE_RE.test(prompt);
+  const listCount = prompt.match(LIST_ITEM_RE)?.length ?? 0;
+  const fileCount = uniqueFileMentions(prompt);
+  const hasMultiModule = MULTI_MODULE_RE.test(prompt);
+  const hasRefactor = REFACTOR_ARCH_RE.test(prompt);
+  const hasSecurity = SECURITY_AUDIT_RE.test(prompt);
+  const hasIndependentReview = INDEPENDENT_REVIEW_RE.test(prompt);
+  const matchedLayers = LAYER_PATTERNS.filter((l) => l.re.test(prompt)).length;
+  if (!hasModVerb && hasQaCue) {
+    return finalize({ score: 0, verdict: "single", shouldUseSwarm: false, reasons: ["纯问答/状态查询（无代码修改意图），无需蜂群"], recommendedMode: "fast", recommendedWorkers: 2 });
+  }
+  if (prompt.length < 24 && !hasParallel && !hasMultiModule && !hasRefactor && !hasSecurity && fileCount < 2 && listCount < 2) {
+    return finalize({
+      score: 0,
+      verdict: "single",
+      shouldUseSwarm: false,
+      reasons: ["极短指令且无多模块/并行信号，保持单代理更省更快"],
+      recommendedMode: "fast",
+      recommendedWorkers: 2,
+      ...input.fromHandoff && mode === "auto" ? { downgradedFromHandoff: true } : {}
+    });
+  }
+  let score = 0;
+  const reasons = [];
+  if (hasParallel) {
+    score += 45;
+    reasons.push("含显式并行/多代理/异构协作信号（+45）");
+  }
+  let structureBonus = 0;
+  if (listCount >= 3) {
+    structureBonus = Math.max(structureBonus, 35);
+    reasons.push(`检测到 ${listCount} 项编号/列表子任务（+35）`);
+  } else if (listCount === 2) {
+    structureBonus = Math.max(structureBonus, 20);
+    reasons.push("检测到 2 项列表子任务（+20）");
+  }
+  if (fileCount >= 3) {
+    const pts = 30;
+    if (pts >= structureBonus) reasons.push(`涉及 ${fileCount} 个具体源码/配置文件（+30）`);
+    structureBonus = Math.max(structureBonus, pts);
+  } else if (fileCount === 2 && structureBonus < 15) {
+    structureBonus = 15;
+    reasons.push("涉及 2 个具体文件（+15）");
+  }
+  if (hasMultiModule && structureBonus < 25) {
+    structureBonus = 25;
+    reasons.push("涉及多模块/全栈/切片协作（+25）");
+  } else if (hasMultiModule && structureBonus < 40) {
+    structureBonus = Math.min(40, structureBonus + 5);
+    reasons.push("叠加多模块解耦边界信号（+5）");
+  }
+  score += Math.min(40, structureBonus);
+  if (matchedLayers >= 3) {
+    score += 30;
+    reasons.push(`跨 ${matchedLayers} 个工程层级（如代码/测试/文档/UI）（+30）`);
+  } else if (matchedLayers === 2) {
+    score += 20;
+    reasons.push("跨 2 个工程层级协作（+20）");
+  } else if (hasRefactor) {
+    score += 15;
+    reasons.push("涉及架构重构/迁移改动（+15）");
+  }
+  if (hasSecurity) {
+    const pts = hasIndependentReview ? 25 : 20;
+    score += pts;
+    reasons.push(hasIndependentReview ? "涉及安全审计/回归与独立盲审验收（+25）" : "涉及安全审计/隔离回滚/回归验证（+20）");
+  }
+  if (score > 0) {
+    const repoFiles = input.repoFileCount ?? (input.cwd ? countRepoFilesCached(input.cwd, now) : void 0);
+    if (repoFiles !== void 0 && repoFiles >= 60) {
+      score += 10;
+      reasons.push(`仓库规模较大（>=${repoFiles} 文件，+10）`);
+    } else if (repoFiles !== void 0 && repoFiles >= 25) {
+      score += 5;
+      reasons.push(`仓库规模中等（${repoFiles} 文件，+5）`);
+    }
+  }
+  score = clampScore(score);
+  if (reasons.length === 0) reasons.push("单一局部改动，无明显并行收益");
+  const recommendedMode = score >= 80 || hasSecurity && hasMultiModule ? "teamwork" : hasSecurity || hasIndependentReview ? "boost" : score < 50 ? "fast" : "swarm";
+  const recommendedWorkers = score >= 85 ? 4 : score >= 70 ? 3 : 2;
+  let verdict = "single";
+  let shouldUseSwarm = false;
+  let downgradedFromHandoff = false;
+  if (mode === "off") {
+    verdict = "single";
+    shouldUseSwarm = false;
+  } else if (mode === "suggest") {
+    if (score >= threshold) {
+      verdict = "suggest_swarm";
+      shouldUseSwarm = true;
+    }
+  } else {
+    const autoThreshold = Math.min(100, Math.max(threshold + 10, 70));
+    if (score >= autoThreshold) {
+      verdict = "auto_swarm";
+      shouldUseSwarm = true;
+    } else if (input.fromHandoff && score < 35) {
+      verdict = "single";
+      shouldUseSwarm = false;
+      downgradedFromHandoff = true;
+      reasons.push(`全自动模式下评分 ${score} < 35，已自动降级单代理以节省开销（可加 --force 强制）`);
+    }
+  }
+  return finalize({
+    score,
+    verdict,
+    shouldUseSwarm,
+    reasons,
+    recommendedMode,
+    recommendedWorkers,
+    ...downgradedFromHandoff ? { downgradedFromHandoff: true } : {}
+  });
+}
+
+// src/modules/auto-dispatch/index.ts
+function readMessageText(content) {
+  return content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("");
+}
+function isOwnCardId(id) {
+  return id.startsWith("autodisp-") || id.startsWith("autoesc-");
+}
+var AutoDispatchService = class {
+  constructor(kctx, store, telemetry) {
+    this.kctx = kctx;
+    this.store = store;
+    this.telemetry = telemetry;
+    this.installHooks();
+  }
+  lastDecisions = /* @__PURE__ */ new Map();
+  dismissedSessions = /* @__PURE__ */ new Set();
+  trackedAgents = /* @__PURE__ */ new Map();
+  startingSessions = /* @__PURE__ */ new Set();
+  suppressedNextChat = /* @__PURE__ */ new Set();
+  runtimeOverrides = {};
+  starter = null;
+  monitor = null;
+  disposers = [];
+  getEffectiveConfig() {
+    const cfg = this.kctx.getConfig();
+    return {
+      mode: this.runtimeOverrides.mode ?? cfg.autoDispatchMode ?? DEFAULT_SWARM_CONFIG.autoDispatchMode,
+      threshold: this.runtimeOverrides.threshold ?? cfg.autoDispatchThreshold ?? DEFAULT_AUTO_DISPATCH_THRESHOLD,
+      escalationEnabled: this.runtimeOverrides.escalationEnabled ?? cfg.autoEscalationEnabled ?? true,
+      escalationContextTokens: this.runtimeOverrides.escalationContextTokens ?? cfg.autoEscalationContextTokens ?? DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+      escalationTestFailures: this.runtimeOverrides.escalationTestFailures ?? cfg.autoEscalationTestFailures ?? DEFAULT_AUTO_ESCALATION_TEST_FAILURES
+    };
+  }
+  updateRuntimeConfig(patch) {
+    const next = { ...this.runtimeOverrides };
+    if (patch.mode !== void 0) next.mode = patch.mode;
+    if (patch.threshold !== void 0 && Number.isFinite(patch.threshold)) next.threshold = Math.max(0, Math.min(100, Math.round(patch.threshold)));
+    if (patch.escalationEnabled !== void 0) next.escalationEnabled = patch.escalationEnabled;
+    if (patch.escalationContextTokens !== void 0 && Number.isFinite(patch.escalationContextTokens)) next.escalationContextTokens = Math.max(0, Math.trunc(patch.escalationContextTokens));
+    if (patch.escalationTestFailures !== void 0 && Number.isFinite(patch.escalationTestFailures)) next.escalationTestFailures = Math.max(1, Math.trunc(patch.escalationTestFailures));
+    this.runtimeOverrides = next;
+    return this.getEffectiveConfig();
+  }
+  bindStarter(starter) {
+    this.starter = starter;
+  }
+  dismissSession(sessionId) {
+    this.dismissedSessions.add(sessionId);
+  }
+  suppressNextChatCheck(sessionId) {
+    this.suppressedNextChat.add(sessionId);
+  }
+  getLastDecision(sessionId) {
+    return this.lastDecisions.get(sessionId);
+  }
+  evaluate(request) {
+    const eff = this.getEffectiveConfig();
+    const effectiveMode = request.modeOverride ?? eff.mode;
+    const threshold = request.thresholdOverride !== void 0 && Number.isFinite(request.thresholdOverride) ? Math.max(0, Math.min(100, Math.round(request.thresholdOverride))) : eff.threshold;
+    const decision = evaluateTaskForSwarm({
+      ...request,
+      modeOverride: effectiveMode,
+      config: { autoDispatchMode: effectiveMode, autoDispatchThreshold: threshold }
+    });
+    if (request.sessionId !== void 0) this.lastDecisions.set(request.sessionId, decision);
+    this.kctx.events.emit("autoDispatch:evaluated", {
+      ...request.sessionId !== void 0 ? { sessionId: request.sessionId } : {},
+      mode: effectiveMode,
+      decision,
+      source: request.source ?? "rpc",
+      ts: decision.evaluatedAt
+    });
+    return decision;
+  }
+  resolveLiveAgent(sessionId) {
+    const tracked = this.trackedAgents.get(sessionId);
+    if (tracked !== void 0) return tracked;
+    try {
+      return this.kctx.ctx.get("agents")?.get(brandString3(sessionId));
+    } catch {
+      return void 0;
+    }
+  }
+  isSwarmActiveForSession(session) {
+    if (!this.store.isReady()) return false;
+    try {
+      const state = this.store.getState(session);
+      return state !== null && (state.status === "active" || state.status === "paused");
+    } catch {
+      return false;
+    }
+  }
+  isSwarmActiveForSessionId(sessionId) {
+    if (this.startingSessions.has(sessionId)) return true;
+    const agent = this.resolveLiveAgent(sessionId);
+    if (agent !== void 0) return this.isSwarmActiveForSession(agent.session);
+    try {
+      const session = this.kctx.ctx.get("sessions")?.get(brandString3(sessionId));
+      return session !== void 0 ? this.isSwarmActiveForSession(session) : false;
+    } catch {
+      return false;
+    }
+  }
+  isMockProvider(agent) {
+    const provider = agent.model.current()?.provider.trim().toLowerCase() ?? "";
+    return provider === "mock" || provider === "test" || provider.startsWith("mock-");
+  }
+  clearOwnPendingCard(sessionId) {
+    const pending = this.telemetry.getPendingQuestion(sessionId);
+    if (pending !== null && isOwnCardId(pending.id)) {
+      this.telemetry.setPendingQuestion(sessionId, null);
+    }
+  }
+  invokeStarter(agent, prompt, decision) {
+    if (this.starter === null || this.startingSessions.has(agent.id) || this.isSwarmActiveForSession(agent.session)) return;
+    this.clearOwnPendingCard(agent.id);
+    this.startingSessions.add(agent.id);
+    void Promise.resolve(this.starter(agent, prompt, decision)).catch(() => {
+    }).finally(() => {
+      this.startingSessions.delete(agent.id);
+    });
+  }
+  mountSuggestionCard(agent, prompt, decision) {
+    if (this.telemetry.getPendingQuestion(agent.id) !== null || this.startingSessions.has(agent.id)) return;
+    const handle = this.telemetry.setPendingQuestion(agent.id, {
+      id: `autodisp-${Date.now()}`,
+      title: `检测到适合 Swarm 并行协作的任务（评分 ${decision.score}）`,
+      prompt: `${decision.reasons.slice(0, 3).join("；")}
+推荐模式：${decision.recommendedMode}（${decision.recommendedWorkers} 工蜂）。${decision.savingsHint}`,
+      options: [
+        { id: "start", label: `一键启动 Swarm（推荐 ${decision.recommendedWorkers} 工蜂）`, recommended: true },
+        { id: "single", label: "继续单代理" },
+        { id: "dismiss", label: "本次会话不再提示" }
+      ],
+      allowFreeText: false
+    });
+    void handle.promise.then((answer) => {
+      if (answer === null) return;
+      const picked = answer.selectedOptionIds?.[0] ?? answer.answer;
+      if (picked === "dismiss") this.dismissSession(agent.id);
+      else if (picked === "start") this.invokeStarter(agent, prompt, decision);
+    });
+  }
+  handleEscalation(signal) {
+    this.kctx.events.emit("autoDispatch:escalation", { sessionId: signal.sessionId, signal, ts: signal.triggeredAt });
+    const eff = this.getEffectiveConfig();
+    if (!eff.escalationEnabled || eff.mode === "off" || this.dismissedSessions.has(signal.sessionId)) return;
+    if (this.startingSessions.has(signal.sessionId) || this.isSwarmActiveForSessionId(signal.sessionId)) return;
+    const agent = this.resolveLiveAgent(signal.sessionId);
+    if (agent === void 0 || this.telemetry.getPendingQuestion(signal.sessionId) !== null) return;
+    const handle = this.telemetry.setPendingQuestion(signal.sessionId, {
+      id: `autoesc-${signal.trigger}-${signal.triggeredAt}`,
+      title: signal.trigger === "context_bloat" ? "单代理上下文偏高，建议升级 Swarm" : "检测到测试连挂振荡，建议升级 Swarm",
+      prompt: `${signal.reason}
+建议命令：\`${signal.suggestedCommand}\``,
+      options: [
+        { id: "escalate", label: "升级 Swarm 独立审查/隔离修复", recommended: true },
+        { id: "single", label: "继续单代理" },
+        { id: "dismiss", label: "本次会话不再提示" }
+      ],
+      allowFreeText: false
+    });
+    void handle.promise.then((answer) => {
+      if (answer === null) return;
+      const picked = answer.selectedOptionIds?.[0] ?? answer.answer;
+      if (picked === "dismiss") this.dismissSession(signal.sessionId);
+      else if (picked === "escalate") {
+        const dec = {
+          score: 80,
+          threshold: eff.threshold,
+          verdict: "auto_swarm",
+          shouldUseSwarm: true,
+          reasons: [signal.reason],
+          recommendedMode: signal.recommendedMode,
+          recommendedWorkers: signal.recommendedWorkers,
+          savingsHint: "动态升级可隔离修复并引入独立只读审查，避免上下文继续膨胀或振荡。",
+          evaluatedAt: Date.now(),
+          elapsedMs: 0
+        };
+        this.invokeStarter(agent, signal.suggestedCommand, dec);
+      }
+    });
+  }
+  installHooks() {
+    this.disposers.push(
+      this.kctx.events.on("handoff:started", (ev) => {
+        this.clearOwnPendingCard(ev.sessionId);
+      }, { phase: "bridge", scope: this.kctx.scope, label: "auto-dispatch:handoff-clear-card" }),
+      this.kctx.hooks.on("agent/inbox/claimed", ({ agent, message }) => {
+        const origin = agent.session.header.origin;
+        if (origin === "side" || origin === "subagent") return;
+        this.trackedAgents.set(agent.id, agent);
+        const eff = this.getEffectiveConfig();
+        if (eff.mode === "off" || this.dismissedSessions.has(agent.id) || this.startingSessions.has(agent.id) || this.isSwarmActiveForSession(agent.session)) return;
+        if (message.source?.kind !== "user") return;
+        const text = readMessageText(message.content).trim();
+        if (!text || text.startsWith("/")) return;
+        if (this.suppressedNextChat.delete(agent.id)) return;
+        const decision = this.evaluate({ prompt: text, cwd: agent.session.header.cwd, sessionId: agent.id, source: "chat" });
+        if (decision.verdict === "suggest_swarm") this.mountSuggestionCard(agent, text, decision);
+        else if (decision.verdict === "auto_swarm" && !this.isMockProvider(agent)) this.invokeStarter(agent, text, decision);
+      }, { phase: "policy", scope: this.kctx.scope, label: "auto-dispatch:inbox" }),
+      this.kctx.hooks.on("agent/disposed", ({ agent }) => {
+        this.clearSession(agent.id);
+      }, { phase: "telemetry", scope: this.kctx.scope, label: "auto-dispatch:agent-disposed" }),
+      this.kctx.events.on("scope:disposed", (ev) => {
+        if (ev.scope.startsWith("session:")) {
+          const sid = ev.scope.slice("session:".length);
+          if (sid) this.clearSession(sid);
+        }
+      }, { phase: "bridge", scope: this.kctx.scope, label: "auto-dispatch:scope-cleanup" })
+    );
+    this.monitor = new AutoEscalationMonitor({
+      hooks: this.kctx.hooks,
+      scope: this.kctx.scope,
+      getConfig: () => this.getEffectiveConfig(),
+      isSwarmActive: (sid) => this.isSwarmActiveForSessionId(sid),
+      onSignal: (signal) => this.handleEscalation(signal)
+    });
+  }
+  clearSession(sessionId) {
+    this.trackedAgents.delete(sessionId);
+    this.lastDecisions.delete(sessionId);
+    this.dismissedSessions.delete(sessionId);
+    this.startingSessions.delete(sessionId);
+    this.suppressedNextChat.delete(sessionId);
+    this.monitor?.clearSession(sessionId);
+  }
+  dispose() {
+    this.monitor?.dispose();
+    this.monitor = null;
+    for (const d of this.disposers.reverse()) {
+      try {
+        d();
+      } catch {
+      }
+    }
+    this.disposers.length = 0;
+    this.trackedAgents.clear();
+    this.lastDecisions.clear();
+    this.dismissedSessions.clear();
+    this.startingSessions.clear();
+    this.suppressedNextChat.clear();
+    this.starter = null;
+  }
+};
+var AUTO_DISPATCH_TOKEN = createServiceToken("swarm.autoDispatch");
+function createAutoDispatchModule() {
+  let service = null;
+  return {
+    id: "auto-dispatch",
+    dependsOn: ["store-board", "human-loop", "telemetry-sse"],
+    description: "Zero-token pre-turn task scoring, 1-click Choice Card suggestions, guarded auto-start, and solo-session dynamic escalation.",
+    setup(kctx) {
+      service = new AutoDispatchService(kctx, kctx.require(STORE_TOKEN), kctx.require(TELEMETRY_TOKEN));
+      kctx.provide(AUTO_DISPATCH_TOKEN, service);
+      kctx.onDispose(() => {
+        service?.dispose();
+        service = null;
+      });
+    },
+    dispose() {
+      service?.dispose();
+      service = null;
+    }
+  };
+}
+
 // src/modules/human-loop/approvals.ts
 var HumanApprovalBridge = class {
   constructor(telemetry) {
@@ -3369,7 +5797,7 @@ var HumanApprovalBridge = class {
 
 // src/modules/human-loop/questions.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { brandString } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString4 } from "@deepseek-ai/dsh-brand";
 function extractQuestionSummary(rawArgs) {
   let obj = rawArgs;
   if (typeof rawArgs === "string") {
@@ -3560,7 +5988,7 @@ var HumanQuestionBridge = class {
   answerQuestion(params) {
     const { ctx, sessionId, liveAgent, questionId, rawAnswer, selectedOptionIds } = params;
     const effectiveAnswer = rawAnswer || (selectedOptionIds?.join(", ") ?? "");
-    const sid = brandString(sessionId);
+    const sid = brandString4(sessionId);
     const pendingBefore = this.telemetry.getPendingQuestion(sessionId);
     const meta = this.pendingMeta.get(sid);
     const callIdStr = pendingBefore?.callId ?? (meta?.callId !== void 0 ? String(meta.callId) : void 0);
@@ -3574,7 +6002,7 @@ var HumanQuestionBridge = class {
         answers: questionIds.map((qid, idx) => idx === 0 ? { id: qid, selected, ...isCustom ? { custom: rawAnswer } : {} } : { id: qid, selected: [effectiveAnswer] })
       };
       try {
-        const delivered = uqSvc.answer(liveAgent, brandString(callIdStr), answerBatch);
+        const delivered = uqSvc.answer(liveAgent, brandString4(callIdStr), answerBatch);
         if (delivered) {
           this.telemetry.answerPendingQuestion(sessionId, questionId, effectiveAnswer, selectedOptionIds);
           this.pendingMeta.delete(sid);
@@ -3604,7 +6032,7 @@ var HumanQuestionBridge = class {
     };
   }
   clearSession(sessionId) {
-    const sid = brandString(sessionId);
+    const sid = brandString4(sessionId);
     this.pendingMeta.delete(sid);
     this.telemetry.setPendingQuestion(sessionId, null);
   }
@@ -3648,7 +6076,7 @@ function createHumanLoopModule() {
 // src/modules/proc/exec.ts
 import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
 import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
-import { dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { dirname as dirname2, join as join4, resolve as resolve2 } from "node:path";
 
 // src/modules/proc/distro.ts
 import { existsSync, readFileSync } from "node:fs";
@@ -3793,7 +6221,7 @@ function scrubExternalEnv(kind, baseEnv = process.env) {
 // src/modules/proc/prune.ts
 import { randomBytes } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join as join2 } from "node:path";
 var ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\)|\x1B[@-Z\\-_]/g;
 var ERROR_SIGNAL_RE = /(?:^|\s)(?:error|fail(?:ed|ure)?|exception|assertionerror|typeerror|referenceerror|syntaxerror|traceback|panic|err!|ts\d{4}|enoent|eacces|ebusy|eperm|eisdir|killed|timeout|✗|×)/i;
 var SAFE_LOG_LABEL_RE = /[^a-zA-Z0-9_-]+/g;
@@ -3828,7 +6256,7 @@ function collapseDuplicateLines(lines) {
 function persistRawLogAtomic(logDir, label, raw) {
   const safeLabel = (label || "verify").replace(SAFE_LOG_LABEL_RE, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "verify";
   const fileName = `${safeLabel}-${Date.now()}-${randomBytes(3).toString("hex")}.log`;
-  const targetPath = join(logDir, fileName);
+  const targetPath = join2(logDir, fileName);
   const tmpPath = `${targetPath}.tmp-${process.pid}`;
   try {
     mkdirSync(logDir, { recursive: true });
@@ -3916,7 +6344,7 @@ function smartPruneCommandOutput(raw, options = {}) {
 // src/modules/proc/pwsh.ts
 import { execFile } from "node:child_process";
 import { existsSync as existsSync2 } from "node:fs";
-import { dirname, join as join2, resolve } from "node:path";
+import { dirname, join as join3, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 var PWSH_PROBE_TTL_MS = 3e4;
 var SETUP_HINT_WIN = "未检测到 PowerShell 7.x，已禁用回退至 cmd.exe / PowerShell 5.1。请运行 scripts/setup-pwsh7-win.ps1 安装项目隔离便携版 PowerShell 7.4 LTS。";
@@ -3940,7 +6368,7 @@ function findBundledPwsh7(startDir) {
     for (let depth = 0; depth < 8; depth += 1) {
       if (seen.has(cursor)) break;
       seen.add(cursor);
-      const candidate = join2(cursor, "env", "win", "pwsh", exeName);
+      const candidate = join3(cursor, "env", "win", "pwsh", exeName);
       if (existsSync2(candidate)) return candidate;
       const parent = dirname(cursor);
       if (parent === cursor) break;
@@ -3958,7 +6386,7 @@ function findPwshOnPath() {
     const dir = rawDir.trim().replace(/^"|"$/g, "");
     if (!dir) continue;
     for (const exe of exeNames) {
-      const candidate = join2(dir, exe);
+      const candidate = join3(dir, exe);
       if (existsSync2(candidate)) return candidate;
     }
   }
@@ -4435,13 +6863,13 @@ function resolveWin32Command(executable, args, env) {
   const dirs = pathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
   for (const dir of dirs) {
     for (const ext of [".exe", ".com"]) {
-      const candidate = join3(dir, executable.toLowerCase().endsWith(ext) ? executable : `${executable}${ext}`);
+      const candidate = join4(dir, executable.toLowerCase().endsWith(ext) ? executable : `${executable}${ext}`);
       if (existsSync3(candidate)) return { executable: candidate, args: [...args] };
     }
   }
   for (const dir of dirs) {
     for (const ext of [".cmd", ".bat"]) {
-      const candidate = join3(dir, executable.toLowerCase().endsWith(ext) ? executable : `${executable}${ext}`);
+      const candidate = join4(dir, executable.toLowerCase().endsWith(ext) ? executable : `${executable}${ext}`);
       if (existsSync3(candidate)) {
         const js = parseCmdShimJsEntry(candidate);
         if (js !== null) return { executable: process.execPath, args: [js, ...args] };
@@ -4829,7 +7257,7 @@ function createProcModule(options = {}) {
 // src/modules/router/cc-switch-import.ts
 import { existsSync as existsSync4, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join as join4 } from "node:path";
+import { extname, join as join5 } from "node:path";
 
 // src/modules/router/circuit.ts
 var DEFAULT_MODEL_TARIFFS = [
@@ -5218,7 +7646,7 @@ function extractBaseUrlAndKey(settings) {
   return { baseUrl, apiKey };
 }
 async function importFromCcSwitchDb(options, deps) {
-  const dbPath = options?.dbPath && options.dbPath.trim().length > 0 ? options.dbPath.trim() : join4(homedir(), ".cc-switch", "cc-switch.db");
+  const dbPath = options?.dbPath && options.dbPath.trim().length > 0 ? options.dbPath.trim() : join5(homedir(), ".cc-switch", "cc-switch.db");
   const dryRun = options?.dryRun !== false;
   const fail = (found, error) => ({
     ok: false,
@@ -6546,11 +8974,11 @@ function computeUsageCostUsd(usage, tariff) {
 
 // src/modules/runners/wsl-llm-wire.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { brandString as brandString2 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString5 } from "@deepseek-ai/dsh-brand";
 import {
   createAssistantMessage,
   createToolResultMessage,
-  createUserMessage
+  createUserMessage as createUserMessage2
 } from "@deepseek-ai/dsh-llm";
 function createOpenAiSseState(model, includeUsage = true) {
   return {
@@ -6599,7 +9027,7 @@ function convertOpenAiChatBodyToGenerateOptions(body, route, signal) {
     if (role === "system" || role === "developer") {
       if (text.length > 0) systemParts.push(text);
     } else if (role === "user") {
-      messages.push(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
+      messages.push(createUserMessage2({ content: [{ type: "text", text }], source: { kind: "user" } }));
     } else if (role === "assistant") {
       const blocks = [];
       if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
@@ -6614,7 +9042,7 @@ function convertOpenAiChatBodyToGenerateOptions(body, route, signal) {
         const argsStr = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
         blocks.push({
           type: "tool-call",
-          id: brandString2(typeof tc.id === "string" ? tc.id : `call_${randomBytes2(6).toString("hex")}`),
+          id: brandString5(typeof tc.id === "string" ? tc.id : `call_${randomBytes2(6).toString("hex")}`),
           name: fn.name,
           arguments: argsStr
         });
@@ -6624,7 +9052,7 @@ function convertOpenAiChatBodyToGenerateOptions(body, route, signal) {
       }
     } else if (role === "tool" && typeof msg.tool_call_id === "string") {
       messages.push(createToolResultMessage({
-        callId: brandString2(msg.tool_call_id),
+        callId: brandString5(msg.tool_call_id),
         content: [{ type: "text", text }],
         isError: msg.is_error === true
       }));
@@ -6649,7 +9077,7 @@ function convertOpenAiChatBodyToGenerateOptions(body, route, signal) {
   return {
     provider: route.provider,
     model: route.model,
-    ...route.reasoningEffort ? { reasoningEffort: brandString2(route.reasoningEffort) } : {},
+    ...route.reasoningEffort ? { reasoningEffort: brandString5(route.reasoningEffort) } : {},
     messages,
     ...systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {},
     ...tools.length > 0 ? { tools } : {},
@@ -7361,1767 +9789,15 @@ function createRunnersModule() {
   };
 }
 
-// src/modules/store-board/board.ts
-import { brandString as brandString4 } from "@deepseek-ai/dsh-brand";
-
-// src/modules/store-board/jsonl.ts
-import { createUserMessage as createUserMessage2 } from "@deepseek-ai/dsh-llm";
-import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
-function createSwarmDispatchMessage(input) {
-  return createUserMessage2({
-    content: [{ type: "text", text: input.text }],
-    source: {
-      kind: DISPATCH_MESSAGE_SOURCE_KIND,
-      handoffId: input.handoffId,
-      reason: input.reason,
-      ...input.fromSeq !== void 0 ? { fromSeq: input.fromSeq } : {},
-      ...input.toSeq !== void 0 ? { toSeq: input.toSeq } : {}
-    }
-  });
-}
-function writeBoardRecord(session, input) {
-  const record = {
-    v: 1,
-    handoffId: input.handoffId,
-    seq: input.seq,
-    author: input.author,
-    authorRole: input.authorRole,
-    text: input.text,
-    mentions: parseMentions(input.text),
-    tag: input.tag ?? parseBoardTag(input.text),
-    screenshots: extractScreenshots(input.text),
-    channel: input.channel ?? DEFAULT_CHANNEL,
-    ...input.meta !== void 0 ? { meta: input.meta } : {},
-    ts: input.ts ?? Date.now()
-  };
-  const eventSeq = appendPluginRecord(session, BOARD_RECORD_TYPE, record);
-  return { eventSeq, record };
-}
-function writeRosterSnapshot(session, input) {
-  const record = {
-    v: 1,
-    handoffId: input.handoffId,
-    status: input.status,
-    mode: input.mode,
-    title: input.title,
-    objective: input.objective,
-    members: [...input.members],
-    plan: [...input.plan],
-    metrics: { ...input.metrics },
-    ...input.landHistory !== void 0 ? { landHistory: [...input.landHistory] } : {},
-    ...input.awaitingHuman !== void 0 ? { awaitingHuman: input.awaitingHuman } : {},
-    updatedAt: input.updatedAt ?? Date.now()
-  };
-  const eventSeq = appendPluginRecord(session, ROSTER_RECORD_TYPE, record);
-  return { eventSeq, record };
-}
-function writeDeltaRecord(session, delta) {
-  const eventSeq = appendPluginRecord(session, DELTA_RECORD_TYPE, delta);
-  return { eventSeq, record: delta };
-}
-
-// src/modules/store-board/board-routing.ts
-var MAX_WATCHDOG_NUDGES = 3;
-var MAX_COORDINATOR_STOP_NUDGES = 3;
-var MAX_WORKER_STOP_NUDGES = 1;
-var WAKEUP_PREVIEW_LIMIT = 500;
-function syncTriageExtras(telemetry, rootSessionId, state) {
-  if (telemetry === void 0 || state === null) return;
-  const blockedTasks = state.plan.filter((t) => t.status === "blocked").length;
-  const unlandedWorkers = state.members.filter(
-    (m) => m.role !== "coordinator" && m.workspaceMode === "tree" && m.state !== "killed" && m.landed !== true
-  ).length;
-  telemetry.updateTriageExtras(rootSessionId, { blockedTasks, unlandedWorkers });
-}
-function mergeAndFilterUnreadPosts(diskPosts, livePosts, effectiveSince, lowerName, mentionsOnly) {
-  const mergedBySeq = /* @__PURE__ */ new Map();
-  for (const p of diskPosts) mergedBySeq.set(p.seq, p);
-  for (const p of livePosts) mergedBySeq.set(p.seq, p);
-  return [...mergedBySeq.values()].sort((a, b) => a.seq - b.seq).filter((p) => {
-    if (p.seq <= effectiveSince) return false;
-    if (p.author.toLowerCase() === lowerName) return false;
-    if (!mentionsOnly) return true;
-    return p.mentions.some((m) => memberMatchesMention(lowerName, m));
-  });
-}
-function installStopGateViaGateway(params) {
-  const lowerName = params.memberName.toLowerCase();
-  const scope = workerScopeId(params.rootAgent.id, lowerName);
-  const disposePreStep = params.hooks.on("agent/pre-step", async ({ agent }, next) => {
-    params.clearParked(agent.id);
-    return next();
-  }, {
-    target: params.agentCtx,
-    phase: "policy",
-    scope,
-    label: `board:stop-gate-clear-parked:${lowerName}`
-  });
-  const disposeStopping = params.hooks.on("agent/turn-stopping", ({ agent, signal }) => {
-    if (signal.aborted) return;
-    if (params.isParked(agent.id)) return;
-    const state = params.store.getState(params.rootAgent.session);
-    if (state === null || state.status !== "active") return;
-    if (lowerName === "coordinator") {
-      const hasWorkingPeer = state.members.some((m) => m.role !== "coordinator" && m.state === "working");
-      const hasOpenTasks = state.plan.some((t) => t.status !== "done");
-      if (!hasWorkingPeer && !hasOpenTasks) return;
-      const count2 = (params.stopGateNudges.get(agent.id) ?? 0) + 1;
-      params.stopGateNudges.set(agent.id, count2);
-      if (count2 > MAX_COORDINATOR_STOP_NUDGES) return;
-      agent.steer(createSwarmDispatchMessage({
-        handoffId: state.handoffId,
-        reason: "stop-gate",
-        text: "当前仍有工作中的成员或未完成任务。若需等待成员回报，请调用 swarm_wait；若所有验证与合入已完成，请在公共板发布不带 @ 的 `[done] <摘要>` 收尾后再向用户汇报。"
-      }));
-      return;
-    }
-    const member = state.members.find((m) => m.name === lowerName);
-    if (member === void 0 || member.state === "killed") return;
-    if (params.postedSinceWake.has(agent.id)) return;
-    const count = (params.stopGateNudges.get(agent.id) ?? 0) + 1;
-    params.stopGateNudges.set(agent.id, count);
-    if (count > MAX_WORKER_STOP_NUDGES) return;
-    agent.steer(createSwarmDispatchMessage({
-      handoffId: state.handoffId,
-      reason: "stop-gate",
-      text: "你尚未在公共板汇报结果。请在同一轮内调用 post_message（以 `[done]` 或 `[blocked]` 开头并 `@目标成员`）并紧接着调用 swarm_wait 进入零成本等待。"
-    }));
-  }, {
-    target: params.agentCtx,
-    phase: "policy",
-    scope,
-    label: `board:stop-gate:${lowerName}`
-  });
-  return () => {
-    disposeStopping();
-    disposePreStep();
-    for (const sid of params.parkedWaiters.keys()) {
-      if (params.ctx.agents.get(sid) === void 0) params.cleanupAgent(sid);
-    }
-  };
-}
-async function sweepWatchdogRoots(deps) {
-  const cfg = deps.getConfig();
-  const stallThreshold = Math.max(5e3, cfg.stallTimeoutMs);
-  for (const [rootId, tracked] of deps.activeRoots.entries()) {
-    const state = deps.store.getState(tracked.rootAgent.session);
-    if (state === null || state.status !== "active") continue;
-    const workingMembers = state.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
-    if (deps.telemetry !== void 0) {
-      deps.telemetry.setBudgetPolicy(rootId, {
-        maxSwarmTokens: cfg.maxSwarmTokens,
-        maxEstimatedCostUsd: cfg.maxEstimatedCostUsd
-      });
-      const alerts = deps.telemetry.inspectWatchdog(rootId, {
-        workingMembers,
-        workerSilenceTimeoutMs: cfg.workerSilenceTimeoutMs,
-        softHeartbeatSteps: cfg.workerSoftHeartbeatSteps,
-        maxWorkerSteps: cfg.maxWorkerSteps,
-        now: deps.now
-      });
-      let trippedExceeded = false;
-      for (const alert of alerts) {
-        if (alert.kind === "budget_exceeded") {
-          if (tracked.budgetExceededTripped) continue;
-          tracked.budgetExceededTripped = true;
-          trippedExceeded = true;
-          const tok = deps.telemetry.getTokenSummary(rootId);
-          deps.store.syncMetrics(tracked.rootAgent.session, state.handoffId, {
-            tokenUsage: tok.tokenTotals,
-            cacheHitRate: tok.cacheHitRate,
-            boostShare: tok.boostShare,
-            budgetPct: tok.budgetPct
-          }, deps.now);
-          deps.store.appendBoardPost(tracked.rootAgent.session, {
-            handoffId: state.handoffId,
-            author: "watchdog",
-            authorRole: "system",
-            tag: "checkpoint",
-            text: `[checkpoint] ${alert.detail}`
-          });
-          if (deps.onBudgetExceeded !== void 0) await deps.onBudgetExceeded(tracked.rootAgent, alert);
-          else await deps.sessions.pauseAllForRoot(tracked.rootAgent);
-          break;
-        }
-        if (alert.kind === "budget_warn") {
-          const tok = deps.telemetry.getTokenSummary(rootId);
-          deps.store.syncMetrics(tracked.rootAgent.session, state.handoffId, {
-            tokenUsage: tok.tokenTotals,
-            cacheHitRate: tok.cacheHitRate,
-            boostShare: tok.boostShare,
-            budgetPct: tok.budgetPct
-          }, deps.now);
-          await deps.postMessage(tracked.rootAgent, {
-            author: "watchdog",
-            authorRole: "system",
-            tag: "checkpoint",
-            text: `[checkpoint] @coordinator ${alert.detail}`
-          });
-          continue;
-        }
-        if (alert.kind === "step_soft_heartbeat" && alert.member !== void 0) {
-          const workerAgent = deps.sessions.getLiveWorker(rootId, alert.member);
-          if (workerAgent !== void 0 && workerAgent.status === "running") {
-            workerAgent.steer(createSwarmDispatchMessage({
-              handoffId: state.handoffId,
-              reason: "step-heartbeat",
-              text: `[步数心跳提醒] ${alert.detail}`
-            }));
-          }
-          continue;
-        }
-        if (alert.kind === "step_hard_limit" && alert.member !== void 0) {
-          const lastAlert = tracked.hardLimitAlertsByMember.get(alert.member) ?? 0;
-          if (deps.now - lastAlert < stallThreshold) continue;
-          tracked.hardLimitAlertsByMember.set(alert.member, deps.now);
-          const workerAgent = deps.sessions.getLiveWorker(rootId, alert.member);
-          if (workerAgent !== void 0 && workerAgent.status === "running") {
-            workerAgent.steer(createSwarmDispatchMessage({
-              handoffId: state.handoffId,
-              reason: "step-heartbeat",
-              text: `[硬步数上限] ${alert.detail} 请立即停止额外探索，在公共板发布 [checkpoint] 或 [blocked] 并调用 swarm_wait 等待指令。`
-            }));
-          }
-          await deps.postMessage(tracked.rootAgent, {
-            author: "watchdog",
-            authorRole: "system",
-            tag: "stall",
-            text: `[stall] @coordinator ${alert.detail}`
-          });
-          continue;
-        }
-        if (alert.kind === "oscillation_loop" && alert.member !== void 0) {
-          await deps.postMessage(tracked.rootAgent, {
-            author: "watchdog",
-            authorRole: "system",
-            tag: "stall",
-            text: `[stall] @coordinator @${alert.member} ${alert.detail} 建议切换 Boost 推理或由协调者介入排查根因。`
-          });
-          continue;
-        }
-        if (alert.kind === "silent_worker" && alert.member !== void 0) {
-          const rec = tracked.silentAlertsByMember.get(alert.member) ?? { count: 0, lastAt: 0 };
-          if (rec.count >= MAX_WATCHDOG_NUDGES) continue;
-          const silenceBackoff = Math.max(5e3, cfg.workerSilenceTimeoutMs) * Math.pow(2, rec.count);
-          if (rec.lastAt > 0 && deps.now - rec.lastAt < silenceBackoff) continue;
-          tracked.silentAlertsByMember.set(alert.member, { count: rec.count + 1, lastAt: deps.now });
-          await deps.postMessage(tracked.rootAgent, {
-            author: "watchdog",
-            authorRole: "system",
-            tag: "stall",
-            text: `[stall] @coordinator ${alert.detail}`
-          });
-        }
-      }
-      if (trippedExceeded) continue;
-    }
-    const anyWorkerWorking = workingMembers.length > 0;
-    const rootRunning = tracked.rootAgent.status === "running" && !deps.headlessCoordWaiters.has(rootId);
-    if (anyWorkerWorking || rootRunning) {
-      tracked.lastActivityAt = deps.now;
-      continue;
-    }
-    const hasUnfinishedPlan = state.plan.some((t) => t.status !== "done");
-    const hasWaitingWorkers = state.members.some((m) => m.role !== "coordinator" && m.state === "waiting");
-    if (!hasUnfinishedPlan && !hasWaitingWorkers) continue;
-    const backoff = stallThreshold * Math.pow(2, tracked.stallNudgeCount);
-    const quietSince = Math.max(tracked.lastActivityAt, tracked.lastNudgeAt);
-    if (deps.now - quietSince < backoff || tracked.stallNudgeCount >= MAX_WATCHDOG_NUDGES) continue;
-    tracked.stallNudgeCount += 1;
-    tracked.lastNudgeAt = deps.now;
-    const pendingSummary = state.plan.filter((t) => t.status !== "done").slice(0, 5).map((t) => `${t.id}(${t.status}${t.owner ? `/@${t.owner}` : ""})`).join(", ");
-    await deps.postMessage(tracked.rootAgent, {
-      author: "watchdog",
-      authorRole: "system",
-      tag: "stall",
-      text: `[stall] @coordinator 检测到全员均已停驻/休眠但协作尚未结束${pendingSummary ? `（未完成任务：${pendingSummary}）` : ""}，请检查进度、唤醒受阻成员或收尾发布 [done]。`
-    });
-  }
-}
-
-// src/modules/store-board/board-controls.ts
-import { brandString as brandString3 } from "@deepseek-ai/dsh-brand";
-async function runSteerWorker(deps, rootSessionId, memberName, message, channel) {
-  const rootAgent = deps.resolveRootAgent(rootSessionId);
-  if (rootAgent === void 0) throw new Error("dsh-swarm: root session is not active");
-  const state = deps.store.getState(rootAgent.session);
-  if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
-  const lowerName = memberName.toLowerCase();
-  const member = state.members.find((m) => m.name === lowerName);
-  if (member === void 0) throw new Error(`dsh-swarm: unknown member "${memberName}"`);
-  if (member.state === "killed") throw new Error(`dsh-swarm: cannot steer permanently killed member "${lowerName}"`);
-  const cleanMessage = message.trim();
-  if (!cleanMessage) throw new Error("dsh-swarm: steer message cannot be empty");
-  const safeChannel = typeof channel === "string" && channel.trim().length > 0 ? channel.trim().slice(0, 64) : DEFAULT_CHANNEL;
-  const boardText = `@${lowerName} ${cleanMessage}`;
-  const record = deps.store.appendBoardPost(rootAgent.session, {
-    handoffId: state.handoffId,
-    author: "human",
-    authorRole: "human",
-    text: boardText,
-    channel: safeChannel,
-    meta: { kind: "steer" }
-  });
-  deps.touchActivity(rootAgent.id);
-  const targetSid = member.role === "coordinator" ? rootAgent.id : member.sessionId ? brandString3(member.sessionId) : void 0;
-  if (targetSid !== void 0) {
-    deps.clearParked(targetSid);
-    deps.clearPostedOnWake(targetSid);
-  }
-  const delivery = await deps.sessions.steerMember(
-    rootAgent,
-    lowerName,
-    `[人工即时改向 #${record.seq}] ${cleanMessage}`,
-    "steer"
-  );
-  if (delivery !== "queued" && targetSid !== void 0 && boardText.length <= WAKEUP_PREVIEW_LIMIT) {
-    deps.recordDeliveredSeq(targetSid, record.seq);
-  }
-  if (member.state !== "working") {
-    deps.store.patchMember(rootAgent.session, state.handoffId, lowerName, { state: "working" });
-  }
-  return {
-    ok: true,
-    workerName: lowerName,
-    delivery,
-    seq: record.seq,
-    state: deps.store.getState(rootAgent.session)
-  };
-}
-async function runRejectAndRetryWorker(deps, rootSessionId, memberName, reason, forceBoostOrOptions) {
-  const rootAgent = deps.resolveRootAgent(rootSessionId);
-  if (rootAgent === void 0) throw new Error("dsh-swarm: root session is not active");
-  const state = deps.store.getState(rootAgent.session);
-  if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
-  const lowerName = memberName.toLowerCase();
-  const member = state.members.find((m) => m.name === lowerName);
-  if (member === void 0 || member.role === "coordinator") {
-    throw new Error(`dsh-swarm: unknown worker "${memberName}"`);
-  }
-  if (member.state === "killed") {
-    throw new Error(`dsh-swarm: cannot reject permanently killed member "${lowerName}"`);
-  }
-  const forceBoost = typeof forceBoostOrOptions === "boolean" ? forceBoostOrOptions : forceBoostOrOptions?.forceBoost === true;
-  const taskId = typeof forceBoostOrOptions === "object" && forceBoostOrOptions !== null ? forceBoostOrOptions.taskId : void 0;
-  const esc = await deps.sessions.recordFailureAndEscalateIfNeeded(
-    rootAgent,
-    lowerName,
-    { ...taskId !== void 0 ? { taskId } : {}, forceBoost }
-  );
-  const cleanReason = reason.trim() || "验收未通过，请按反馈修正后重新提交验证。";
-  const boostNote = esc.escalated && esc.model ? `（已自动升档 Boost: ${esc.model.provider}/${esc.model.model}${esc.model.reasoningEffort ? `:${esc.model.reasoningEffort}` : ""}）` : "";
-  const boardText = `@${lowerName} [blocked] 驳回重做（第 ${esc.attempts} 次）${boostNote}：${cleanReason}`;
-  const record = deps.store.appendBoardPost(rootAgent.session, {
-    handoffId: state.handoffId,
-    author: "human",
-    authorRole: "human",
-    tag: "blocked",
-    text: boardText,
-    meta: {
-      kind: "reject-retry",
-      attempts: esc.attempts,
-      escalated: esc.escalated,
-      ...taskId !== void 0 ? { taskId } : {}
-    }
-  });
-  deps.touchActivity(rootAgent.id);
-  const targetSid = member.sessionId ? brandString3(member.sessionId) : void 0;
-  if (targetSid !== void 0) {
-    deps.clearParked(targetSid);
-    deps.clearPostedOnWake(targetSid);
-  }
-  const delivery = await deps.sessions.steerMember(
-    rootAgent,
-    lowerName,
-    `[驳回重做 #${record.seq}] 第 ${esc.attempts} 次重试${boostNote}：${cleanReason}`,
-    "reject-retry"
-  );
-  if (delivery !== "queued" && targetSid !== void 0 && boardText.length <= WAKEUP_PREVIEW_LIMIT) {
-    deps.recordDeliveredSeq(targetSid, record.seq);
-  }
-  const latestMember = deps.store.getState(rootAgent.session)?.members.find((m) => m.name === lowerName);
-  if (latestMember !== void 0 && latestMember.state !== "working") {
-    deps.store.patchMember(rootAgent.session, state.handoffId, lowerName, { state: "working" });
-  }
-  return {
-    ok: true,
-    workerName: lowerName,
-    attempts: esc.attempts,
-    escalated: esc.escalated,
-    delivery,
-    ...esc.model !== void 0 ? { model: esc.model } : {},
-    seq: record.seq,
-    state: deps.store.getState(rootAgent.session)
-  };
-}
-
-// src/modules/store-board/board.ts
-var SwarmBoardRuntime = class {
-  constructor(ctx, store, sessions, getConfig, onClosingDone, options = {}) {
-    this.ctx = ctx;
-    this.store = store;
-    this.sessions = sessions;
-    this.getConfig = getConfig;
-    this.onClosingDone = onClosingDone;
-    this.options = options;
-    this.telemetry = options.telemetry;
-    this.unlandedTreeChecker = options.getUnlandedTreeMembers;
-    this.events = options.events;
-    this.ownsHooks = options.hooks === void 0;
-    this.hooks = options.hooks ?? new DshHookGateway(ctx);
-  }
-  parkedWaiters = /* @__PURE__ */ new Map();
-  postedSinceWake = /* @__PURE__ */ new Set();
-  stopGateNudges = /* @__PURE__ */ new Map();
-  lastDeliveredSeqByAgent = /* @__PURE__ */ new Map();
-  activeRoots = /* @__PURE__ */ new Map();
-  headlessCoordWaiters = /* @__PURE__ */ new Map();
-  hooks;
-  ownsHooks;
-  events;
-  telemetry;
-  unlandedTreeChecker;
-  watchdogRunning = false;
-  /** Bind live `BoardSessionPort` when microkernel constructs `store-board` before `orchestrator`. */
-  bindSessions(sessions) {
-    this.sessions = sessions;
-  }
-  /** Bind late-wired `getUnlandedTreeMembers` checker (e.g. `worktrees.hasUnlandedChanges` from `adapter`). */
-  bindUnlandedTreeChecker(fn) {
-    this.unlandedTreeChecker = fn;
-  }
-  /** Late-bind `LiveTelemetryHub` for standalone non-kernel wiring. */
-  attachTelemetry(telemetry) {
-    this.telemetry = telemetry;
-  }
-  trackRoot(rootAgent) {
-    this.sessions.registerRoot(rootAgent);
-    const cfg = this.getConfig();
-    this.telemetry?.setBudgetPolicy(rootAgent.id, {
-      maxSwarmTokens: cfg.maxSwarmTokens,
-      maxEstimatedCostUsd: cfg.maxEstimatedCostUsd
-    });
-    if (this.store.isReady()) {
-      try {
-        syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
-      } catch {
-      }
-    }
-    const existing = this.activeRoots.get(rootAgent.id);
-    const now = Date.now();
-    if (existing !== void 0) {
-      existing.lastActivityAt = now;
-      existing.stallNudgeCount = 0;
-      existing.budgetExceededTripped = false;
-      return;
-    }
-    this.activeRoots.set(rootAgent.id, {
-      rootAgent,
-      lastActivityAt: now,
-      stallNudgeCount: 0,
-      lastNudgeAt: 0,
-      budgetExceededTripped: false,
-      silentAlertsByMember: /* @__PURE__ */ new Map(),
-      hardLimitAlertsByMember: /* @__PURE__ */ new Map()
-    });
-  }
-  untrackRoot(rootSessionId) {
-    this.sessions.unregisterRoot(rootSessionId);
-    const waiter = this.headlessCoordWaiters.get(rootSessionId);
-    if (waiter !== void 0) {
-      this.headlessCoordWaiters.delete(rootSessionId);
-      waiter.reject(new Error("dsh-swarm: /handoff 协作已结束或被终止"));
-    }
-    const tracked = this.activeRoots.get(rootSessionId);
-    if (tracked !== void 0 && this.store.isReady()) {
-      try {
-        const st = this.store.getState(tracked.rootAgent.session);
-        if (st !== null) {
-          for (const m of st.members) {
-            if (m.sessionId) this.cleanupAgent(brandString4(m.sessionId));
-          }
-        }
-      } catch {
-      }
-    }
-    this.activeRoots.delete(rootSessionId);
-    this.cleanupAgent(rootSessionId);
-    for (const [sid, w] of this.parkedWaiters.entries()) {
-      if (w.rootSessionId === rootSessionId) this.cleanupAgent(sid);
-    }
-  }
-  cleanupAgent(agentId) {
-    this.parkedWaiters.delete(agentId);
-    this.postedSinceWake.delete(agentId);
-    this.stopGateNudges.delete(agentId);
-    this.lastDeliveredSeqByAgent.delete(agentId);
-  }
-  recordDeliveredSeq(agentId, seq) {
-    if (!Number.isFinite(seq) || seq <= 0) return;
-    const intSeq = Math.trunc(seq);
-    const prev = this.lastDeliveredSeqByAgent.get(agentId) ?? 0;
-    if (intSeq > prev) this.lastDeliveredSeqByAgent.set(agentId, intSeq);
-  }
-  getDeliveredCursor(agentId) {
-    return this.lastDeliveredSeqByAgent.get(agentId) ?? 0;
-  }
-  touchActivity(rootSessionId) {
-    const tracked = this.activeRoots.get(rootSessionId);
-    if (tracked !== void 0) {
-      tracked.lastActivityAt = Date.now();
-      tracked.stallNudgeCount = 0;
-    }
-  }
-  isParkedOnSwarmWait(agentId) {
-    return this.parkedWaiters.has(agentId);
-  }
-  clearParked(agentId) {
-    this.parkedWaiters.delete(agentId);
-  }
-  markPosted(agentId) {
-    this.postedSinceWake.add(agentId);
-    this.stopGateNudges.set(agentId, 0);
-  }
-  clearPostedOnWake(agentId) {
-    this.postedSinceWake.delete(agentId);
-    this.stopGateNudges.set(agentId, 0);
-  }
-  clearMemberWatchdogAlerts(rootSessionId, memberName) {
-    const tracked = this.activeRoots.get(rootSessionId);
-    if (tracked === void 0) return;
-    const key = memberName.toLowerCase();
-    tracked.silentAlertsByMember.delete(key);
-    tracked.hardLimitAlertsByMember.delete(key);
-  }
-  handleWorkerIdle(rootSessionId, memberName, agent) {
-    this.touchActivity(rootSessionId);
-    this.clearMemberWatchdogAlerts(rootSessionId, memberName);
-    this.telemetry?.recordTurnIdle(rootSessionId, memberName);
-    if (this.isParkedOnSwarmWait(agent.id)) return;
-    const tracked = this.activeRoots.get(rootSessionId);
-    if (tracked === void 0) return;
-    const state = this.store.getState(tracked.rootAgent.session);
-    if (state === null) return;
-    const member = state.members.find((m) => m.name === memberName.toLowerCase());
-    if (member === void 0 || member.state === "killed" || member.state === "waiting") return;
-    this.store.patchMember(tracked.rootAgent.session, state.handoffId, memberName, { state: "waiting" });
-    syncTriageExtras(this.telemetry, rootSessionId, this.store.getState(tracked.rootAgent.session));
-  }
-  resolveRootAgent(rootSessionId) {
-    return this.activeRoots.get(rootSessionId)?.rootAgent ?? this.ctx.agents.get(rootSessionId);
-  }
-  async postMessage(rootAgent, input) {
-    const state = this.store.getState(rootAgent.session);
-    if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
-    const safeChannel = typeof input.channel === "string" && input.channel.trim().length > 0 ? input.channel.trim().slice(0, 64) : DEFAULT_CHANNEL;
-    const record = this.store.appendBoardPost(rootAgent.session, {
-      handoffId: state.handoffId,
-      author: input.author,
-      authorRole: input.authorRole,
-      text: input.text,
-      tag: input.tag,
-      channel: safeChannel,
-      meta: input.meta
-    });
-    if (input.author !== "watchdog") this.touchActivity(rootAgent.id);
-    const authorLower = input.author.toLowerCase();
-    const authorMember = state.members.find((m) => m.name === authorLower);
-    if (authorMember !== void 0) {
-      this.clearMemberWatchdogAlerts(rootAgent.id, authorMember.name);
-      const authorSid = authorMember.role === "coordinator" ? rootAgent.id : authorMember.sessionId ? brandString4(authorMember.sessionId) : void 0;
-      if (authorSid !== void 0) this.markPosted(authorSid);
-      if (authorMember.lastPostedSeq !== record.seq) {
-        this.store.patchMember(rootAgent.session, state.handoffId, authorMember.name, { lastPostedSeq: record.seq });
-      }
-    }
-    if (authorLower === "coordinator" && record.tag === "done" && record.mentions.length === 0) {
-      if (input.meta?.discardUnlanded !== true) {
-        const unlandedMembers = await this.findUnlandedTreeMembers(rootAgent, state);
-        if (unlandedMembers.length > 0) {
-          const warning = `无法收尾关闭：仍有未合入的 tree 工作树 [${unlandedMembers.join(", ")}]。请先执行 swarm{action:"land"} 合入，或确认放弃未合入修改后以 meta:{discardUnlanded:true} 再次发布 [done]。`;
-          this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: state.handoffId, post: record, woke: [], ts: record.ts });
-          return { record, woke: [], blockedClose: true, unlandedMembers, warning };
-        }
-      }
-      if (this.telemetry !== void 0) {
-        const tok = this.telemetry.getTokenSummary(rootAgent.id);
-        this.store.syncMetrics(rootAgent.session, state.handoffId, {
-          tokenUsage: tok.tokenTotals,
-          cacheHitRate: tok.cacheHitRate,
-          boostShare: tok.boostShare,
-          budgetPct: tok.budgetPct
-        });
-      }
-      this.store.updateStatus(rootAgent.session, state.handoffId, "done");
-      this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: state.handoffId, post: record, woke: [], ts: record.ts });
-      await this.onClosingDone?.(rootAgent);
-      return { record, woke: [] };
-    }
-    const latestState = this.store.getState(rootAgent.session) ?? state;
-    if (latestState.status !== "active") {
-      this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: latestState.handoffId, post: record, woke: [], ts: record.ts });
-      return { record, woke: [] };
-    }
-    const wokeNames = [];
-    let taggedVerifierOrCritic = false;
-    const now = Date.now();
-    for (const m of latestState.members) {
-      if (m.name === authorLower || !shouldWakeMember(m, record)) continue;
-      if (m.role === "verifier" || m.role === "critic") taggedVerifierOrCritic = true;
-      const targetSid = m.role === "coordinator" ? rootAgent.id : m.sessionId ? brandString4(m.sessionId) : void 0;
-      if (targetSid !== void 0) {
-        this.clearParked(targetSid);
-        this.clearPostedOnWake(targetSid);
-      }
-      if (m.state !== "working") {
-        this.store.patchMember(rootAgent.session, latestState.handoffId, m.name, { state: "working" }, void 0, now);
-      }
-      wokeNames.push(m.name);
-    }
-    if (input.author === "watchdog") {
-      this.store.syncMetrics(rootAgent.session, latestState.handoffId, { metricsDelta: { stallNudges: 1 } }, now);
-    }
-    if (this.getConfig().autoAdvanceDag !== false && taggedVerifierOrCritic) {
-      const explicitTaskId = typeof input.meta?.taskId === "string" ? input.meta.taskId : void 0;
-      const toVerify = latestState.plan.filter((task) => (explicitTaskId !== void 0 && task.id === explicitTaskId || authorLower !== "coordinator" && task.owner?.toLowerCase() === authorLower) && task.status === "in_progress").map((task) => ({ ...task, status: "verifying", updatedAt: now }));
-      if (toVerify.length > 0) this.store.upsertPlan(rootAgent.session, latestState.handoffId, toVerify, false, now);
-    }
-    const isTruncated = record.text.length > WAKEUP_PREVIEW_LIMIT;
-    const previewBody = isTruncated ? `${record.text.slice(0, WAKEUP_PREVIEW_LIMIT)}…（全文请调用 read_board{seqs:[${record.seq}]} 读取）` : record.text;
-    const wakeupText = `[公共板新消息 #${record.seq}] @${record.author}${record.tag !== "note" ? ` [${record.tag}]` : ""}: ${previewBody}`;
-    for (const targetName of wokeNames) {
-      const targetMember = latestState.members.find((m) => m.name === targetName);
-      const targetSid = targetMember?.role === "coordinator" ? rootAgent.id : targetMember?.sessionId ? brandString4(targetMember.sessionId) : void 0;
-      if (targetName === "coordinator") {
-        const headlessWaiter = this.headlessCoordWaiters.get(rootAgent.id);
-        if (headlessWaiter !== void 0) {
-          this.headlessCoordWaiters.delete(rootAgent.id);
-          headlessWaiter.resolve();
-          continue;
-        }
-      } else if (record.tag === "blocked" && (input.authorRole === "verifier" || input.authorRole === "critic")) {
-        let rejectedTaskId;
-        if (this.getConfig().autoAdvanceDag !== false) {
-          const explicitTaskId = typeof input.meta?.taskId === "string" ? input.meta.taskId : void 0;
-          const curState = this.store.getState(rootAgent.session) ?? latestState;
-          const blockedTasks = curState.plan.filter((t) => explicitTaskId !== void 0 && t.id === explicitTaskId || t.owner?.toLowerCase() === targetName && (t.status === "verifying" || t.status === "in_progress"));
-          if (blockedTasks.length > 0) {
-            rejectedTaskId = blockedTasks[0].id;
-            this.store.upsertPlan(
-              rootAgent.session,
-              latestState.handoffId,
-              blockedTasks.map((t) => ({ ...t, status: "blocked", updatedAt: Date.now() })),
-              false
-            );
-          }
-        }
-        try {
-          await this.sessions.recordFailureAndEscalateIfNeeded(
-            rootAgent,
-            targetName,
-            rejectedTaskId !== void 0 ? { taskId: rejectedTaskId } : void 0
-          );
-        } catch {
-        }
-      }
-      try {
-        const delivery = await this.sessions.dispatchMessage(
-          rootAgent,
-          targetName,
-          wakeupText,
-          input.author === "watchdog" ? "watchdog-nudge" : "board-wake",
-          { fromSeq: record.seq, toSeq: record.seq }
-        );
-        if (delivery === "dispatched" && !isTruncated && targetSid !== void 0) {
-          this.recordDeliveredSeq(targetSid, record.seq);
-        }
-      } catch {
-      }
-    }
-    syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
-    this.events?.emit("board:posted", { sessionId: rootAgent.id, handoffId: latestState.handoffId, post: record, woke: wokeNames, ts: record.ts });
-    return { record, woke: wokeNames };
-  }
-  async findUnlandedTreeMembers(rootAgent, state) {
-    if (this.unlandedTreeChecker !== void 0) {
-      return await this.unlandedTreeChecker(rootAgent, state);
-    }
-    return state.members.filter((m) => m.role !== "coordinator" && m.workspaceMode === "tree" && m.landed !== true && m.state !== "killed").map((m) => m.name);
-  }
-  async advanceDagOnLand(rootAgent, memberName, verified) {
-    if (!verified || this.getConfig().autoAdvanceDag === false) {
-      return { completedTaskIds: [], wokenTasks: [] };
-    }
-    const state = this.store.getState(rootAgent.session);
-    if (state === null || state.plan.length === 0) return { completedTaskIds: [], wokenTasks: [] };
-    const lowerName = memberName.toLowerCase();
-    const now = Date.now();
-    const prevReadyIds = new Set(state.plan.filter((t) => isTaskReady(t, state.plan)).map((t) => t.id));
-    const completed = state.plan.filter((t) => t.owner?.toLowerCase() === lowerName && t.status !== "done").map((t) => ({ ...t, status: "done", updatedAt: now }));
-    if (completed.length === 0) return { completedTaskIds: [], wokenTasks: [] };
-    this.store.upsertPlan(rootAgent.session, state.handoffId, completed, false, now);
-    this.sessions.resetMemberFailureCount(rootAgent.id, lowerName);
-    const updatedState = this.store.getState(rootAgent.session) ?? state;
-    const wokenTasks = [];
-    const toStart = [];
-    for (const t of updatedState.plan) {
-      if (t.status !== "pending" || prevReadyIds.has(t.id) || !isTaskReady(t, updatedState.plan)) continue;
-      if (t.owner && updatedState.members.some((m) => m.name === t.owner.toLowerCase() && m.state !== "killed")) {
-        toStart.push({ ...t, status: "in_progress", updatedAt: now });
-        wokenTasks.push({ taskId: t.id, owner: t.owner.toLowerCase() });
-      }
-    }
-    if (toStart.length > 0) {
-      this.store.upsertPlan(rootAgent.session, state.handoffId, toStart, false, now);
-      for (const item of toStart) {
-        const owner = item.owner.toLowerCase();
-        await this.postMessage(rootAgent, {
-          author: "watchdog",
-          authorRole: "system",
-          tag: "note",
-          text: `@${owner} 前置任务已合入验证通过，下游任务 \`${item.id}\`（${item.title}）已自动解锁为进行中，请继续推进。`,
-          meta: { taskId: item.id, autoUnlocked: true }
-        });
-      }
-    }
-    syncTriageExtras(this.telemetry, rootAgent.id, this.store.getState(rootAgent.session));
-    return { completedTaskIds: completed.map((t) => t.id), wokenTasks };
-  }
-  controlDeps() {
-    return {
-      resolveRootAgent: (id) => this.resolveRootAgent(id),
-      store: this.store,
-      sessions: this.sessions,
-      touchActivity: (id) => this.touchActivity(id),
-      clearParked: (id) => this.clearParked(id),
-      clearPostedOnWake: (id) => this.clearPostedOnWake(id),
-      recordDeliveredSeq: (id, seq) => this.recordDeliveredSeq(id, seq)
-    };
-  }
-  steerWorker(rootSessionId, memberName, message, channel) {
-    return runSteerWorker(this.controlDeps(), rootSessionId, memberName, message, channel);
-  }
-  rejectAndRetryWorker(rootSessionId, memberName, reason, forceBoostOrOptions) {
-    return runRejectAndRetryWorker(this.controlDeps(), rootSessionId, memberName, reason, forceBoostOrOptions);
-  }
-  async swarmWait(rootAgent, callerAgent, memberName, since, mentionsOnly, exec) {
-    const state = this.store.getState(rootAgent.session);
-    if (state === null) throw new Error("dsh-swarm: 当前会话没有活跃的 /handoff 协作");
-    const allPosts = await this.store.readAllBoardPosts(rootAgent.session, state.handoffId);
-    const freshState = this.store.getState(rootAgent.session);
-    if (freshState === null || freshState.status !== "active") {
-      this.clearParked(callerAgent.id);
-      return { wokeImmediately: false, headSeq: freshState?.boardHeadSeq ?? state.boardHeadSeq, posts: [] };
-    }
-    const cursor = this.getDeliveredCursor(callerAgent.id);
-    const effectiveSince = since === void 0 || !Number.isFinite(since) ? cursor : Math.min(Math.max(0, Math.trunc(since)), cursor);
-    const lowerName = memberName.toLowerCase();
-    const unread = mergeAndFilterUnreadPosts(allPosts, freshState.board, effectiveSince, lowerName, mentionsOnly);
-    if (unread.length > 0) {
-      this.clearParked(callerAgent.id);
-      this.recordDeliveredSeq(callerAgent.id, unread[unread.length - 1].seq);
-      return { wokeImmediately: true, headSeq: freshState.boardHeadSeq, posts: unread };
-    }
-    const isHeadlessOneShot = this.ctx.get("appExit") !== void 0 && this.ctx.get("webServer") === void 0;
-    if (lowerName === "coordinator" && isHeadlessOneShot) {
-      this.telemetry?.recordTurnIdle(rootAgent.id, lowerName);
-      this.store.patchMember(rootAgent.session, freshState.handoffId, lowerName, {
-        state: "waiting",
-        wakeMode: mentionsOnly ? "mentions" : "all",
-        waitSince: effectiveSince
-      });
-      await new Promise((resolve15, reject) => {
-        const onAbort = () => {
-          this.headlessCoordWaiters.delete(rootAgent.id);
-          reject(exec.signal.reason ?? new Error("dsh-swarm: headless coordinator swarm_wait aborted"));
-        };
-        if (exec.signal.aborted) {
-          onAbort();
-          return;
-        }
-        exec.signal.addEventListener("abort", onAbort, { once: true });
-        this.headlessCoordWaiters.set(rootAgent.id, {
-          resolve: () => {
-            exec.signal.removeEventListener("abort", onAbort);
-            this.headlessCoordWaiters.delete(rootAgent.id);
-            resolve15();
-          },
-          reject: (err) => {
-            exec.signal.removeEventListener("abort", onAbort);
-            this.headlessCoordWaiters.delete(rootAgent.id);
-            reject(err);
-          }
-        });
-      });
-      const beforeReadState = this.store.getState(rootAgent.session) ?? state;
-      const latestPosts = await this.store.readAllBoardPosts(rootAgent.session, beforeReadState.handoffId);
-      const freshAfterWake = this.store.getState(rootAgent.session) ?? beforeReadState;
-      const freshUnread = mergeAndFilterUnreadPosts(latestPosts, freshAfterWake.board, effectiveSince, lowerName, mentionsOnly);
-      if (freshUnread.length > 0) this.recordDeliveredSeq(callerAgent.id, freshUnread[freshUnread.length - 1].seq);
-      this.telemetry?.recordTurnStart(rootAgent.id, lowerName);
-      this.store.patchMember(rootAgent.session, freshAfterWake.handoffId, lowerName, { state: "working" });
-      return { wokeImmediately: true, headSeq: freshAfterWake.boardHeadSeq, posts: freshUnread };
-    }
-    this.parkedWaiters.set(callerAgent.id, { memberName: lowerName, rootSessionId: rootAgent.id, since: effectiveSince, mentionsOnly });
-    this.stopGateNudges.set(callerAgent.id, 0);
-    this.telemetry?.recordTurnIdle(rootAgent.id, lowerName);
-    this.store.patchMember(rootAgent.session, freshState.handoffId, lowerName, {
-      state: "waiting",
-      wakeMode: mentionsOnly ? "mentions" : "all",
-      waitSince: effectiveSince
-    });
-    exec.concludeTurn();
-    return { wokeImmediately: false, headSeq: freshState.boardHeadSeq, posts: [] };
-  }
-  installStopGate(agentCtx, rootAgent, memberName) {
-    return installStopGateViaGateway({
-      hooks: this.hooks,
-      ctx: this.ctx,
-      agentCtx,
-      rootAgent,
-      memberName,
-      store: this.store,
-      isParked: (id) => this.isParkedOnSwarmWait(id),
-      clearParked: (id) => this.clearParked(id),
-      postedSinceWake: this.postedSinceWake,
-      stopGateNudges: this.stopGateNudges,
-      parkedWaiters: this.parkedWaiters,
-      cleanupAgent: (id) => this.cleanupAgent(id)
-    });
-  }
-  startWatchdog() {
-    return this.ctx.effect(() => {
-      const intervalMs = Math.max(2e3, this.getConfig().watchdogIntervalMs);
-      const timer = setInterval(() => {
-        if (!this.watchdogRunning) void this.tickWatchdog().catch(() => {
-        });
-      }, intervalMs);
-      timer.unref?.();
-      return () => {
-        clearInterval(timer);
-      };
-    });
-  }
-  async tickWatchdog(now = Date.now()) {
-    if (this.watchdogRunning || !this.store.isReady()) return;
-    this.watchdogRunning = true;
-    try {
-      await sweepWatchdogRoots({
-        activeRoots: this.activeRoots,
-        store: this.store,
-        sessions: this.sessions,
-        telemetry: this.telemetry,
-        getConfig: this.getConfig,
-        headlessCoordWaiters: this.headlessCoordWaiters,
-        onBudgetExceeded: this.options.onBudgetExceeded,
-        postMessage: (rootAgent, input) => this.postMessage(rootAgent, input),
-        now
-      });
-    } finally {
-      this.watchdogRunning = false;
-    }
-  }
-  dispose() {
-    if (this.ownsHooks) this.hooks.dispose();
-  }
-};
-
-// src/modules/store-board/store.ts
-import { pluginRecordOf as pluginRecordOf3 } from "@deepseek-ai/dsh-session-store";
-
-// src/modules/store-board/state-projection.ts
-import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
-function applyMetricsDelta(metrics, delta) {
-  if (delta === void 0) return metrics;
-  return {
-    ...metrics,
-    turnsUsed: Math.max(0, metrics.turnsUsed + (delta.turnsUsed ?? 0)),
-    boostEscalations: Math.max(0, metrics.boostEscalations + (delta.boostEscalations ?? 0)),
-    failovers: Math.max(0, metrics.failovers + (delta.failovers ?? 0)),
-    stallNudges: Math.max(0, metrics.stallNudges + (delta.stallNudges ?? 0))
-  };
-}
-function applyMemberPatchFields(member, patch, ts) {
-  const next = {
-    ...member,
-    ...patch.state !== void 0 ? { state: patch.state } : {},
-    ...patch.tier !== void 0 ? { tier: patch.tier } : {},
-    ...patch.model !== void 0 ? { model: patch.model } : {},
-    ...patch.boostEffective !== void 0 ? { boostEffective: patch.boostEffective } : {},
-    ...patch.agentRuntime !== void 0 ? { agentRuntime: patch.agentRuntime } : {},
-    ...patch.agentEnv !== void 0 ? { agentEnv: patch.agentEnv } : {},
-    ...patch.externalSessionId !== void 0 ? { externalSessionId: patch.externalSessionId } : {},
-    ...patch.routeProvider !== void 0 ? { routeProvider: patch.routeProvider } : {},
-    ...patch.routeModel !== void 0 ? { routeModel: patch.routeModel } : {},
-    ...patch.stickyRouteKey !== void 0 && patch.stickyRouteKey !== "" ? { stickyRouteKey: patch.stickyRouteKey } : {},
-    ...patch.contextMode !== void 0 ? { contextMode: patch.contextMode } : {},
-    ...patch.wakeMode !== void 0 ? { wakeMode: patch.wakeMode } : {},
-    ...patch.waitSince !== void 0 ? { waitSince: patch.waitSince } : {},
-    ...patch.lastPostedSeq !== void 0 ? { lastPostedSeq: patch.lastPostedSeq } : {},
-    ...patch.landed !== void 0 ? { landed: patch.landed } : {},
-    ...patch.lastLandId !== void 0 ? { lastLandId: patch.lastLandId } : {},
-    ...patch.killReason !== void 0 ? { killReason: patch.killReason } : {},
-    ...patch.ownedPaths !== void 0 ? { ownedPaths: [...patch.ownedPaths] } : {},
-    ...patch.workspaceMode !== void 0 ? { workspaceMode: patch.workspaceMode } : {},
-    ...patch.workspacePath !== void 0 ? { workspacePath: patch.workspacePath } : {},
-    ...patch.baseSha !== void 0 ? { baseSha: patch.baseSha } : {},
-    updatedAt: ts
-  };
-  if (patch.stickyRouteKey === "") {
-    const { stickyRouteKey: _cleared, ...withoutSticky } = next;
-    return withoutSticky;
-  }
-  return next;
-}
-function markRollbackInEntries(entries, landId, ts) {
-  if (!entries || entries.length === 0) return { next: entries ? [...entries] : void 0, changed: false };
-  let changed = false;
-  const next = entries.map((e) => {
-    if (e.landId !== landId || e.rolledBack === true) return e;
-    changed = true;
-    return { ...e, rolledBack: true, rolledBackAt: ts };
-  });
-  return { next, changed };
-}
-var swarmProjectionStateSchema = swarmStateViewSchema.nullable();
-function applySwarmDelta(state, delta) {
-  if (state === null || state.handoffId !== delta.handoffId) {
-    if (delta.op !== "status") return state;
-    return {
-      handoffId: delta.handoffId,
-      status: delta.status,
-      mode: delta.mode ?? "swarm",
-      title: delta.title ?? "",
-      objective: delta.objective ?? "",
-      members: [],
-      plan: [],
-      boardHeadSeq: 0,
-      truncatedBeforeSeq: 0,
-      board: [],
-      metrics: { turnsUsed: 0, boostEscalations: 0, failovers: 0, stallNudges: 0 },
-      updatedAt: delta.ts
-    };
-  }
-  const nextUpdatedAt = Math.max(state.updatedAt, delta.ts);
-  switch (delta.op) {
-    case "status":
-      return {
-        ...state,
-        status: delta.status,
-        ...delta.mode !== void 0 ? { mode: delta.mode } : {},
-        ...delta.title !== void 0 ? { title: delta.title } : {},
-        ...delta.objective !== void 0 ? { objective: delta.objective } : {},
-        updatedAt: nextUpdatedAt
-      };
-    case "member_upsert": {
-      const targetName = delta.member.name.toLowerCase();
-      const idx = state.members.findIndex((m) => m.name.toLowerCase() === targetName);
-      const nextMembers = idx === -1 ? [...state.members, delta.member] : state.members.map((m, i) => i === idx ? delta.member : m);
-      return {
-        ...state,
-        members: nextMembers,
-        metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
-        updatedAt: nextUpdatedAt
-      };
-    }
-    case "member_patch": {
-      const targetName = delta.name.toLowerCase();
-      const idx = state.members.findIndex((m) => m.name.toLowerCase() === targetName);
-      if (idx === -1) {
-        if (delta.metricsDelta === void 0) return state;
-        return {
-          ...state,
-          metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
-          updatedAt: nextUpdatedAt
-        };
-      }
-      const nextMembers = state.members.map(
-        (m, i) => i === idx ? applyMemberPatchFields(m, delta.patch, delta.ts) : m
-      );
-      return {
-        ...state,
-        members: nextMembers,
-        metrics: applyMetricsDelta(state.metrics, delta.metricsDelta),
-        updatedAt: nextUpdatedAt
-      };
-    }
-    case "plan_upsert":
-      return {
-        ...state,
-        plan: mergePlanTasks(state.plan, delta.items, delta.replaceAll === true),
-        updatedAt: nextUpdatedAt
-      };
-    case "land_record": {
-      const entry = delta.entry;
-      const targetName = entry.member.toLowerCase();
-      const prevHistory = state.landHistory ?? [];
-      const nextHistory = [...prevHistory, entry];
-      const nextMembers = state.members.map((m) => {
-        if (m.name.toLowerCase() !== targetName) return m;
-        return {
-          ...m,
-          landed: true,
-          lastLandId: entry.landId,
-          landHistory: [...m.landHistory ?? [], entry],
-          updatedAt: delta.ts
-        };
-      });
-      return {
-        ...state,
-        members: nextMembers,
-        landHistory: nextHistory,
-        updatedAt: nextUpdatedAt
-      };
-    }
-    case "land_rollback": {
-      const histResult = markRollbackInEntries(state.landHistory, delta.landId, delta.ts);
-      const targetName = delta.member?.toLowerCase();
-      let anyMemberChanged = false;
-      const nextMembers = state.members.map((m) => {
-        const ownsEntry = targetName !== void 0 && m.name.toLowerCase() === targetName || (m.landHistory?.some((e) => e.landId === delta.landId) ?? false);
-        if (!ownsEntry) return m;
-        const memberHist = markRollbackInEntries(m.landHistory, delta.landId, delta.ts);
-        const remaining = (memberHist.next ?? []).filter((e) => e.rolledBack !== true);
-        const nextLanded = remaining.length > 0;
-        const nextLastLandId = remaining.length > 0 ? remaining[remaining.length - 1].landId : void 0;
-        const landedChanged = m.landed !== nextLanded || m.lastLandId !== nextLastLandId;
-        if (!memberHist.changed && !landedChanged) return m;
-        anyMemberChanged = true;
-        const updated = {
-          ...m,
-          landed: nextLanded,
-          ...memberHist.next !== void 0 ? { landHistory: memberHist.next } : {},
-          updatedAt: delta.ts
-        };
-        if (nextLastLandId !== void 0) updated.lastLandId = nextLastLandId;
-        else delete updated.lastLandId;
-        return updated;
-      });
-      if (!histResult.changed && !anyMemberChanged) return state;
-      return {
-        ...state,
-        members: nextMembers,
-        ...histResult.next !== void 0 ? { landHistory: histResult.next } : {},
-        updatedAt: nextUpdatedAt
-      };
-    }
-    case "metrics_sync": {
-      const nextMetrics = {
-        ...applyMetricsDelta(state.metrics, delta.metricsDelta),
-        ...delta.tokenUsage !== void 0 ? { tokenUsage: delta.tokenUsage } : {},
-        ...delta.cacheHitRate !== void 0 ? { cacheHitRate: delta.cacheHitRate } : {},
-        ...delta.boostShare !== void 0 ? { boostShare: delta.boostShare } : {},
-        ...delta.budgetPct !== void 0 ? { budgetPct: delta.budgetPct } : {}
-      };
-      return {
-        ...state,
-        metrics: nextMetrics,
-        updatedAt: nextUpdatedAt
-      };
-    }
-    case "awaiting_human":
-      return {
-        ...state,
-        awaitingHuman: delta.awaitingHuman,
-        updatedAt: nextUpdatedAt
-      };
-  }
-}
-function applySwarmEvent(state, event) {
-  const record = pluginRecordOf(event);
-  if (record === void 0) return state;
-  if (record.type === ROSTER_RECORD_TYPE) {
-    const parsed = rosterSnapshotRecordSchema.safeParse(record.data);
-    if (!parsed.success) return state;
-    const snap = parsed.data;
-    const sameHandoff = state !== null && state.handoffId === snap.handoffId;
-    const landHistory = snap.landHistory ?? (sameHandoff ? state.landHistory : void 0);
-    const awaitingHuman = snap.awaitingHuman !== void 0 ? snap.awaitingHuman : sameHandoff ? state.awaitingHuman : void 0;
-    return {
-      handoffId: snap.handoffId,
-      status: snap.status,
-      mode: snap.mode,
-      title: snap.title,
-      objective: snap.objective,
-      members: snap.members,
-      plan: snap.plan,
-      boardHeadSeq: sameHandoff ? state.boardHeadSeq : 0,
-      truncatedBeforeSeq: sameHandoff ? state.truncatedBeforeSeq : 0,
-      board: sameHandoff ? state.board : [],
-      metrics: snap.metrics,
-      ...landHistory !== void 0 ? { landHistory } : {},
-      ...awaitingHuman !== void 0 ? { awaitingHuman } : {},
-      updatedAt: snap.updatedAt
-    };
-  }
-  if (record.type === DELTA_RECORD_TYPE) {
-    const parsed = swarmDeltaRecordSchema.safeParse(record.data);
-    if (!parsed.success) return state;
-    return applySwarmDelta(state, parsed.data);
-  }
-  if (record.type === BOARD_RECORD_TYPE) {
-    const parsed = boardRecordSchema.safeParse(record.data);
-    if (!parsed.success) return state;
-    const post = parsed.data;
-    if (state === null || state.handoffId !== post.handoffId) {
-      return {
-        handoffId: post.handoffId,
-        status: "active",
-        mode: "swarm",
-        title: "",
-        objective: "",
-        members: [],
-        plan: [],
-        boardHeadSeq: post.seq,
-        truncatedBeforeSeq: 0,
-        board: [post],
-        metrics: { turnsUsed: 0, boostEscalations: 0, failovers: 0, stallNudges: 0 },
-        updatedAt: post.ts
-      };
-    }
-    const nextBoard = state.board.length >= BOARD_WIRE_LIMIT ? [...state.board.slice(state.board.length - BOARD_WIRE_LIMIT + 1), post] : [...state.board, post];
-    const truncatedBeforeSeq = nextBoard.length > 0 && nextBoard[0].seq > 1 ? nextBoard[0].seq : state.truncatedBeforeSeq;
-    return {
-      ...state,
-      boardHeadSeq: Math.max(state.boardHeadSeq, post.seq),
-      truncatedBeforeSeq,
-      board: nextBoard,
-      updatedAt: Math.max(state.updatedAt, post.ts)
-    };
-  }
-  return state;
-}
-var swarmProjectionDefinition = {
-  key: PROJECTION_KEY,
-  stateVersion: 2,
-  stateSchema: swarmProjectionStateSchema,
-  init: () => null,
-  apply: applySwarmEvent,
-  wire: {
-    summary: false,
-    viewSchema: swarmProjectionStateSchema,
-    view: (state) => state
-  }
-};
-
-// src/modules/store-board/summary-projection.ts
-import { pluginRecordOf as pluginRecordOf2 } from "@deepseek-ai/dsh-session-store";
-import { z as z4 } from "zod";
-var summaryMemberMetaSchema = z4.object({
-  role: memberRoleSchema,
-  state: memberStateSchema,
-  workspaceMode: workspaceModeSchema,
-  landed: z4.boolean(),
-  activeLandIds: z4.array(z4.string())
-});
-var swarmSummaryInternalSchema = z4.object({
-  handoffId: z4.string().min(1),
-  status: handoffStatusSchema,
-  mode: handoffModeSchema,
-  title: z4.string(),
-  members: z4.record(z4.string(), summaryMemberMetaSchema),
-  plan: z4.record(z4.string(), taskStatusSchema),
-  awaitingHuman: awaitingHumanSchema.nullable(),
-  tokenTotals: tokenTotalsSchema,
-  budgetPct: z4.number().nonnegative(),
-  updatedAt: z4.number(),
-  view: swarmSummaryViewSchema
-}).nullable();
-function buildSummaryViewFromInternal(handoffId, status, mode, title, members, plan, awaitingHuman, tokenTotals, budgetPct, updatedAt) {
-  let activeCount = 0;
-  let waitingCount = 0;
-  let unlandedCount = 0;
-  for (const m of Object.values(members)) {
-    if (m.state === "killed") continue;
-    if (m.state === "working") activeCount += 1;
-    else if (m.state === "waiting") waitingCount += 1;
-    if (m.role !== "coordinator" && m.workspaceMode === "tree" && !m.landed) {
-      unlandedCount += 1;
-    }
-  }
-  let blockedCount = 0;
-  let doneTasks = 0;
-  const planValues = Object.values(plan);
-  for (const st of planValues) {
-    if (st === "blocked") blockedCount += 1;
-    if (st === "done") doneTasks += 1;
-  }
-  return {
-    handoffId,
-    status,
-    mode,
-    title,
-    activeCount,
-    waitingCount,
-    blockedCount,
-    unlandedCount,
-    doneTasks,
-    totalTasks: planValues.length,
-    awaitingHuman,
-    tokenTotals,
-    budgetPct,
-    updatedAt
-  };
-}
-function applySwarmSummaryEvent(state, event) {
-  const record = pluginRecordOf2(event);
-  if (record === void 0) return state;
-  if (record.type === ROSTER_RECORD_TYPE) {
-    const parsed = rosterSnapshotRecordSchema.safeParse(record.data);
-    if (!parsed.success) return state;
-    const snap = parsed.data;
-    const sameHandoff = state !== null && state.handoffId === snap.handoffId;
-    const members = {};
-    for (const m of snap.members) {
-      members[m.name.toLowerCase()] = {
-        role: m.role,
-        state: m.state,
-        workspaceMode: m.workspaceMode,
-        landed: m.landed === true,
-        activeLandIds: (m.landHistory ?? []).filter((e) => e.rolledBack !== true).map((e) => e.landId)
-      };
-    }
-    const plan = {};
-    for (const t of snap.plan) plan[t.id] = t.status;
-    const awaitingHuman = snap.awaitingHuman !== void 0 ? snap.awaitingHuman : sameHandoff ? state.awaitingHuman : null;
-    const tokenTotals = snap.metrics.tokenUsage ?? (sameHandoff ? state.tokenTotals : { ...EMPTY_TOKEN_TOTALS });
-    const budgetPct = snap.metrics.budgetPct ?? (sameHandoff ? state.budgetPct : 0);
-    const view = buildSummaryViewFromInternal(
-      snap.handoffId,
-      snap.status,
-      snap.mode,
-      snap.title,
-      members,
-      plan,
-      awaitingHuman,
-      tokenTotals,
-      budgetPct,
-      snap.updatedAt
-    );
-    return {
-      handoffId: snap.handoffId,
-      status: snap.status,
-      mode: snap.mode,
-      title: snap.title,
-      members,
-      plan,
-      awaitingHuman,
-      tokenTotals,
-      budgetPct,
-      updatedAt: snap.updatedAt,
-      view
-    };
-  }
-  if (record.type === DELTA_RECORD_TYPE) {
-    const parsed = swarmDeltaRecordSchema.safeParse(record.data);
-    if (!parsed.success) return state;
-    const delta = parsed.data;
-    if (state === null || state.handoffId !== delta.handoffId) {
-      if (delta.op !== "status") return state;
-      const mode2 = delta.mode ?? "swarm";
-      const title2 = delta.title ?? "";
-      const tokenTotals2 = { ...EMPTY_TOKEN_TOTALS };
-      const view2 = buildSummaryViewFromInternal(
-        delta.handoffId,
-        delta.status,
-        mode2,
-        title2,
-        {},
-        {},
-        null,
-        tokenTotals2,
-        0,
-        delta.ts
-      );
-      return {
-        handoffId: delta.handoffId,
-        status: delta.status,
-        mode: mode2,
-        title: title2,
-        members: {},
-        plan: {},
-        awaitingHuman: null,
-        tokenTotals: tokenTotals2,
-        budgetPct: 0,
-        updatedAt: delta.ts,
-        view: view2
-      };
-    }
-    let status = state.status;
-    let mode = state.mode;
-    let title = state.title;
-    let members = state.members;
-    let plan = state.plan;
-    let awaitingHuman = state.awaitingHuman;
-    let tokenTotals = state.tokenTotals;
-    let budgetPct = state.budgetPct;
-    const updatedAt = Math.max(state.updatedAt, delta.ts);
-    switch (delta.op) {
-      case "status":
-        status = delta.status;
-        if (delta.mode !== void 0) mode = delta.mode;
-        if (delta.title !== void 0) title = delta.title;
-        break;
-      case "member_upsert": {
-        const key = delta.member.name.toLowerCase();
-        members = {
-          ...members,
-          [key]: {
-            role: delta.member.role,
-            state: delta.member.state,
-            workspaceMode: delta.member.workspaceMode,
-            landed: delta.member.landed === true,
-            activeLandIds: (delta.member.landHistory ?? []).filter((e) => e.rolledBack !== true).map((e) => e.landId)
-          }
-        };
-        break;
-      }
-      case "member_patch": {
-        const key = delta.name.toLowerCase();
-        const prev = members[key];
-        if (prev === void 0) return state;
-        const nextState = delta.patch.state ?? prev.state;
-        const nextMode = delta.patch.workspaceMode ?? prev.workspaceMode;
-        const nextLanded = delta.patch.landed ?? prev.landed;
-        if (nextState === prev.state && nextMode === prev.workspaceMode && nextLanded === prev.landed) {
-          return state;
-        }
-        members = { ...members, [key]: { ...prev, state: nextState, workspaceMode: nextMode, landed: nextLanded } };
-        break;
-      }
-      case "plan_upsert": {
-        if (delta.replaceAll === true) {
-          const nextPlan = {};
-          for (const item of delta.items) nextPlan[item.id] = item.status;
-          plan = nextPlan;
-        } else {
-          let changed = false;
-          const nextPlan = { ...plan };
-          for (const item of delta.items) {
-            if (nextPlan[item.id] !== item.status) {
-              nextPlan[item.id] = item.status;
-              changed = true;
-            }
-          }
-          if (!changed) return state;
-          plan = nextPlan;
-        }
-        break;
-      }
-      case "land_record": {
-        const key = delta.entry.member.toLowerCase();
-        const prev = members[key];
-        if (prev === void 0) return state;
-        members = {
-          ...members,
-          [key]: { ...prev, landed: true, activeLandIds: [...prev.activeLandIds, delta.entry.landId] }
-        };
-        break;
-      }
-      case "land_rollback": {
-        const nextMembers = { ...members };
-        let changed = false;
-        for (const [key, prev] of Object.entries(members)) {
-          if (!prev.activeLandIds.includes(delta.landId) && key !== delta.member?.toLowerCase()) continue;
-          const remaining = prev.activeLandIds.filter((id) => id !== delta.landId);
-          const nextLanded = remaining.length > 0;
-          if (remaining.length === prev.activeLandIds.length && nextLanded === prev.landed) continue;
-          nextMembers[key] = { ...prev, landed: nextLanded, activeLandIds: remaining };
-          changed = true;
-        }
-        if (!changed) return state;
-        members = nextMembers;
-        break;
-      }
-      case "metrics_sync":
-        if (delta.tokenUsage === void 0 && delta.budgetPct === void 0) return state;
-        if (delta.tokenUsage !== void 0) tokenTotals = delta.tokenUsage;
-        if (delta.budgetPct !== void 0) budgetPct = delta.budgetPct;
-        break;
-      case "awaiting_human":
-        awaitingHuman = delta.awaitingHuman;
-        break;
-    }
-    const view = buildSummaryViewFromInternal(
-      state.handoffId,
-      status,
-      mode,
-      title,
-      members,
-      plan,
-      awaitingHuman,
-      tokenTotals,
-      budgetPct,
-      updatedAt
-    );
-    return {
-      handoffId: state.handoffId,
-      status,
-      mode,
-      title,
-      members,
-      plan,
-      awaitingHuman,
-      tokenTotals,
-      budgetPct,
-      updatedAt,
-      view
-    };
-  }
-  return state;
-}
-var swarmSummaryProjectionDefinition = {
-  key: SUMMARY_PROJECTION_KEY,
-  stateVersion: 1,
-  stateSchema: swarmSummaryInternalSchema,
-  init: () => null,
-  apply: applySwarmSummaryEvent,
-  wire: {
-    summary: true,
-    viewSchema: swarmSummaryViewSchema.nullable(),
-    view: (state) => state?.view ?? null
-  }
-};
-
-// src/modules/store-board/store.ts
-function normalizeDoubleEscapedNewlines(text) {
-  if (!text.includes("\\n") || text.includes("\n")) return text;
-  let out = "";
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] === "`") {
-      let tickLen = 1;
-      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
-      const fence = "`".repeat(tickLen);
-      let search = i + tickLen;
-      let close = -1;
-      while (search < text.length) {
-        const hit = text.indexOf(fence, search);
-        if (hit === -1) break;
-        const prevTick = hit > 0 && text[hit - 1] === "`";
-        const nextTick = hit + tickLen < text.length && text[hit + tickLen] === "`";
-        if (!prevTick && !nextTick) {
-          close = hit;
-          break;
-        }
-        search = hit + 1;
-      }
-      if (close !== -1) {
-        out += text.slice(i, close + tickLen);
-        i = close + tickLen;
-      } else {
-        out += fence;
-        i += tickLen;
-      }
-      continue;
-    }
-    if (text[i] === "\\") {
-      let bs = 1;
-      while (i + bs < text.length && text[i + bs] === "\\") bs += 1;
-      if (bs % 2 === 1 && text[i + bs] === "n") {
-        out += "\\".repeat(bs - 1) + "\n";
-        i += bs + 1;
-      } else {
-        out += "\\".repeat(bs);
-        i += bs;
-      }
-      continue;
-    }
-    out += text[i];
-    i += 1;
-  }
-  return out;
-}
-var SwarmStore = class {
-  constructor(ctx, events) {
-    this.ctx = ctx;
-    this.events = events;
-  }
-  handle;
-  summaryHandle;
-  async init() {
-    if (this.handle !== void 0) return this.handle;
-    this.handle = await this.ctx.sessionProjections.register(swarmProjectionDefinition);
-    this.summaryHandle = await this.ctx.sessionProjections.register(swarmSummaryProjectionDefinition);
-    return this.handle;
-  }
-  async dispose() {
-    const h = this.handle;
-    const sh = this.summaryHandle;
-    this.handle = void 0;
-    this.summaryHandle = void 0;
-    if (sh !== void 0) await sh.dispose();
-    if (h !== void 0) await h.dispose();
-  }
-  isReady() {
-    return this.handle !== void 0;
-  }
-  getState(session) {
-    if (this.handle === void 0) {
-      throw new Error("dsh-swarm: SwarmStore.init() must be called before getState()");
-    }
-    return this.handle.stateOf(session);
-  }
-  getSummaryView(session, overrides) {
-    if (this.handle === void 0) {
-      throw new Error("dsh-swarm: SwarmStore.init() must be called before getSummaryView()");
-    }
-    const base = this.summaryHandle?.stateOf(session)?.view ?? null;
-    if (base !== null) {
-      if (overrides === void 0) return base;
-      return {
-        ...base,
-        awaitingHuman: overrides.awaitingHuman !== void 0 ? overrides.awaitingHuman : base.awaitingHuman,
-        tokenTotals: overrides.tokenTotals ?? base.tokenTotals,
-        budgetPct: overrides.budgetPct ?? base.budgetPct
-      };
-    }
-    const full = this.handle.stateOf(session);
-    return full !== null ? computeSwarmSummaryView(full, overrides) : null;
-  }
-  appendBoardPost(session, input) {
-    const current = this.getState(session);
-    const nextSeq = input.seq ?? (current?.handoffId === input.handoffId ? current.boardHeadSeq : 0) + 1;
-    return writeBoardRecord(session, {
-      ...input,
-      text: normalizeDoubleEscapedNewlines(input.text),
-      seq: nextSeq
-    }).record;
-  }
-  saveRoster(session, input) {
-    const record = writeRosterSnapshot(session, input).record;
-    this.events?.emit("handoff:started", {
-      sessionId: session.id,
-      handoffId: record.handoffId,
-      mode: record.mode,
-      objective: record.objective,
-      ts: record.updatedAt
-    });
-    return record;
-  }
-  appendDelta(session, delta) {
-    return writeDeltaRecord(session, delta).record;
-  }
-  updateStatus(session, handoffId, status, extra, ts = Date.now()) {
-    const delta = this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "status",
-      status,
-      ...extra?.mode !== void 0 ? { mode: extra.mode } : {},
-      ...extra?.title !== void 0 ? { title: extra.title } : {},
-      ...extra?.objective !== void 0 ? { objective: extra.objective } : {},
-      ts
-    });
-    this.events?.emit("handoff:status", { sessionId: session.id, handoffId, status, ts });
-    return delta;
-  }
-  upsertMember(session, handoffId, member, metricsDelta, ts = Date.now()) {
-    const delta = this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "member_upsert",
-      member,
-      ...metricsDelta !== void 0 ? { metricsDelta } : {},
-      ts
-    });
-    this.events?.emit("member:added", { sessionId: session.id, handoffId, member, ts });
-    return delta;
-  }
-  patchMember(session, handoffId, name2, patch, metricsDelta, ts = Date.now()) {
-    const lower = name2.toLowerCase();
-    const delta = this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "member_patch",
-      name: lower,
-      patch,
-      ...metricsDelta !== void 0 ? { metricsDelta } : {},
-      ts
-    });
-    if (patch.state === "killed") {
-      this.events?.emit("member:killed", {
-        sessionId: session.id,
-        handoffId,
-        name: lower,
-        reason: patch.killReason,
-        ts
-      });
-    } else {
-      this.events?.emit("member:updated", { sessionId: session.id, handoffId, name: lower, patch, ts });
-    }
-    return delta;
-  }
-  upsertPlan(session, handoffId, items, replaceAll = false, ts = Date.now()) {
-    const delta = this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "plan_upsert",
-      items: [...items],
-      ...replaceAll ? { replaceAll: true } : {},
-      ts
-    });
-    const state = this.getState(session);
-    if (state !== null) {
-      this.events?.emit("plan:updated", { sessionId: session.id, handoffId, plan: state.plan, ts });
-    }
-    return delta;
-  }
-  recordLand(session, handoffId, entry, ts = Date.now()) {
-    return this.appendDelta(session, { v: 1, handoffId, op: "land_record", entry, ts });
-  }
-  recordRollback(session, handoffId, landId, member, ts = Date.now()) {
-    return this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "land_rollback",
-      landId,
-      ...member !== void 0 ? { member: member.toLowerCase() } : {},
-      ts
-    });
-  }
-  syncMetrics(session, handoffId, payload, ts = Date.now()) {
-    return this.appendDelta(session, {
-      v: 1,
-      handoffId,
-      op: "metrics_sync",
-      ...payload.metricsDelta !== void 0 ? { metricsDelta: payload.metricsDelta } : {},
-      ...payload.tokenUsage !== void 0 ? { tokenUsage: payload.tokenUsage } : {},
-      ...payload.cacheHitRate !== void 0 ? { cacheHitRate: payload.cacheHitRate } : {},
-      ...payload.boostShare !== void 0 ? { boostShare: payload.boostShare } : {},
-      ...payload.budgetPct !== void 0 ? { budgetPct: payload.budgetPct } : {},
-      ts
-    });
-  }
-  setAwaitingHuman(session, handoffId, awaitingHuman, ts = Date.now()) {
-    const delta = this.appendDelta(session, { v: 1, handoffId, op: "awaiting_human", awaitingHuman, ts });
-    this.events?.emit("human:awaiting", { sessionId: session.id, awaiting: awaitingHuman, ts });
-    return delta;
-  }
-  recordTaskFailure(session, taskId, now = Date.now()) {
-    const state = this.getState(session);
-    if (state === null) return { task: void 0, shouldEscalateBoost: false };
-    const result = applyTaskFailureAttempt(state.plan, taskId, now);
-    if (result.task === void 0) return { task: void 0, shouldEscalateBoost: false };
-    this.upsertPlan(session, state.handoffId, [result.task], false, now);
-    return { task: result.task, shouldEscalateBoost: result.shouldEscalateBoost };
-  }
-  reconcileAfterRestart(session, liveMemberNames = /* @__PURE__ */ new Set()) {
-    const state = this.getState(session);
-    if (state === null) {
-      return { recovered: false, state: null, stoppedMembers: [] };
-    }
-    const now = Date.now();
-    const stoppedMembers = [];
-    for (const member of state.members) {
-      if (member.state === "killed") continue;
-      if (member.role === "coordinator") {
-        if (member.state === "working") {
-          this.patchMember(session, state.handoffId, member.name, { state: "waiting" }, void 0, now);
-        }
-        continue;
-      }
-      if (liveMemberNames.has(member.name)) continue;
-      if (member.state === "working" || member.state === "waiting") {
-        this.patchMember(session, state.handoffId, member.name, { state: "stopped" }, void 0, now);
-        stoppedMembers.push({ ...member, state: "stopped", updatedAt: now });
-      }
-    }
-    const updatedState = this.getState(session);
-    return {
-      recovered: updatedState !== null && (updatedState.status === "active" || updatedState.status === "paused"),
-      state: updatedState,
-      stoppedMembers
-    };
-  }
-  async readAllBoardPosts(session, handoffId) {
-    const state = this.getState(session);
-    const targetHandoff = handoffId ?? state?.handoffId;
-    if (!targetHandoff) return [];
-    if (state !== null && state.handoffId === targetHandoff && state.truncatedBeforeSeq === 0) {
-      return [...state.board];
-    }
-    const events = await session.readEvents();
-    const posts = [];
-    for (const event of events) {
-      const rec = pluginRecordOf3(event);
-      if (rec?.type !== BOARD_RECORD_TYPE) continue;
-      const parsed = boardRecordSchema.safeParse(rec.data);
-      if (parsed.success && parsed.data.handoffId === targetHandoff) {
-        posts.push(parsed.data);
-      }
-    }
-    return posts;
-  }
-  async getBoardPage(session, beforeSeq, limit = 50) {
-    const safeLimit = typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : 50;
-    const capped = Math.max(1, Math.min(safeLimit, 200));
-    const safeBeforeSeq = typeof beforeSeq === "number" && Number.isFinite(beforeSeq) ? beforeSeq : void 0;
-    const all = await this.readAllBoardPosts(session);
-    const filtered = safeBeforeSeq !== void 0 ? all.filter((p) => p.seq < safeBeforeSeq) : all;
-    const start = Math.max(0, filtered.length - capped);
-    return { posts: filtered.slice(start), hasMore: start > 0 };
-  }
-};
-
-// src/modules/store-board/index.ts
-var STORE_TOKEN = createServiceToken("swarm.store");
-var BOARD_TOKEN = createServiceToken("swarm.board");
-var UNBOUND_SESSION_PORT = {
-  registerRoot: () => {
-  },
-  unregisterRoot: () => {
-  },
-  dispatchMessage: async () => "queued",
-  steerMember: async () => "queued",
-  recordFailureAndEscalateIfNeeded: async () => ({ escalated: false, attempts: 0 }),
-  resetMemberFailureCount: () => {
-  },
-  pauseAllForRoot: async () => {
-  },
-  getLiveWorker: () => void 0
-};
-function createStoreBoardModule() {
-  let store;
-  let board;
-  return {
-    id: "store-board",
-    dependsOn: [],
-    description: "Durable JSONL store, dual projections (dshSwarm + dshSwarmSummary), public board runtime, stop-gate, and 2-tier watchdog.",
-    async setup(kctx) {
-      store = new SwarmStore(kctx.ctx, kctx.events);
-      await store.init();
-      board = new SwarmBoardRuntime(
-        kctx.ctx,
-        store,
-        UNBOUND_SESSION_PORT,
-        () => kctx.getConfig(),
-        void 0,
-        { hooks: kctx.hooks, events: kctx.events }
-      );
-      kctx.provide(STORE_TOKEN, store);
-      kctx.provide(BOARD_TOKEN, board);
-      kctx.onDispose(async () => {
-        board?.dispose();
-        board = void 0;
-        if (store !== void 0) {
-          await store.dispose();
-          store = void 0;
-        }
-      });
-    }
-  };
-}
-
 // src/modules/orchestrator/manager.ts
-import { brandString as brandString8 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString9 } from "@deepseek-ai/dsh-brand";
 
 // src/modules/orchestrator/dispatch.ts
-import { brandString as brandString6 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString7 } from "@deepseek-ai/dsh-brand";
 import { installModelSelection } from "@deepseek-ai/dsh-agent";
 
 // src/modules/orchestrator/helpers.ts
-import { brandString as brandString5 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString6 } from "@deepseek-ai/dsh-brand";
 
 // src/modules/orchestrator/types.ts
 var MAX_FAILOVERS_PER_TURN = 2;
@@ -9180,7 +9856,7 @@ function toModelSelection(route) {
   return {
     provider: route.provider,
     model: route.model,
-    ...route.reasoningEffort !== void 0 && route.reasoningEffort.length > 0 ? { reasoningEffort: brandString5(route.reasoningEffort) } : {}
+    ...route.reasoningEffort !== void 0 && route.reasoningEffort.length > 0 ? { reasoningEffort: brandString6(route.reasoningEffort) } : {}
   };
 }
 function fromModelSelection(sel) {
@@ -10203,7 +10879,7 @@ function dispatchExternalWorker(oc, rootAgent, member, handoffId, text, reason, 
     }
     if (result.cancelled) return;
     if (reason === "brief" && meta?.toSeq !== void 0 && member.sessionId) {
-      oc.hooks.onInitialBriefDelivered?.(brandString6(member.sessionId), meta.toSeq);
+      oc.hooks.onInitialBriefDelivered?.(brandString7(member.sessionId), meta.toSeq);
     }
     if (oc.hooks.onExternalTurnComplete !== void 0) {
       await oc.hooks.onExternalTurnComplete(rootAgent, member.name, result);
@@ -10322,7 +10998,7 @@ function drainQueue(oc, cbs) {
 
 // src/modules/orchestrator/lifecycle.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { brandString as brandString7 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString8 } from "@deepseek-ai/dsh-brand";
 import { SessionLogOffset } from "@deepseek-ai/dsh-session";
 async function buildForkSeed(oc, sourceSessionId, signal) {
   const query = oc.ctx.get("sessionQuery");
@@ -10374,7 +11050,7 @@ async function spawnWorkerImpl(oc, options, cbs) {
       if (runtimeSpec.kind !== "dsh" && oc.getConfig().externalAgentsEnabled === false) {
         throw new Error("dsh-swarm: external agents are disabled by configuration (externalAgentsEnabled: false)");
       }
-      const extSessionId = brandString7(`swarm-ext-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
+      const extSessionId = brandString8(`swarm-ext-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
       const now2 = Date.now();
       const extMember = {
         name: name2,
@@ -10430,7 +11106,7 @@ async function spawnWorkerImpl(oc, options, cbs) {
     } else if (effectiveContextMode === "diff" && options.diffSummary !== void 0) {
       diffPreamble = options.diffSummary.trim();
     }
-    const workerSessionId = brandString7(`swarm-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
+    const workerSessionId = brandString8(`swarm-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
     const now = Date.now();
     const member = {
       name: name2,
@@ -10662,7 +11338,7 @@ async function killWorkerImpl(oc, rootAgent, memberName, reason, settle) {
   const tombstone = { ...member, state: "killed", ...reason ? { killReason: reason } : {}, updatedAt: now };
   oc.store.patchMember(rootAgent.session, state.handoffId, name2, { state: "killed", ...reason ? { killReason: reason } : {} }, void 0, now);
   if (member.sessionId !== void 0) {
-    const ext = oc.externalResumed.get(brandString7(member.sessionId));
+    const ext = oc.externalResumed.get(brandString8(member.sessionId));
     if (ext !== void 0) {
       if (ext.agent.status === "running") ext.agent.cancel({ kind: "parent" });
       attachKilledTombstoneGuard(oc, ext.agent.ctx, rootAgent.id, name2);
@@ -10976,7 +11652,7 @@ var SwarmSessionManager = class {
       return "dispatched";
     }
     if (member.sessionId !== void 0) {
-      const ext = this.externalResumed.get(brandString8(member.sessionId));
+      const ext = this.externalResumed.get(brandString9(member.sessionId));
       if (ext !== void 0 && !ext.killed) {
         if (member.state !== "working") this.store.patchMember(rootAgent.session, state.handoffId, name2, { state: "working" });
         ext.agent.followup(createSwarmDispatchMessage({ handoffId: state.handoffId, reason, text, fromSeq: meta?.fromSeq, toSeq: meta?.toSeq }));
@@ -11081,7 +11757,7 @@ var SwarmSessionManager = class {
     const pendingResume = this.inFlightResumes.get(key);
     if (pendingResume !== void 0) return pendingResume;
     if (member.sessionId === void 0) throw new Error(`dsh-swarm: member "${member.name}" has no persisted sessionId to resume`);
-    const resumeSessionId = brandString8(member.sessionId);
+    const resumeSessionId = brandString9(member.sessionId);
     const resumePromise = (async () => {
       this.selfResumingSessionIds.add(resumeSessionId);
       try {
@@ -11513,11 +12189,11 @@ function createPromptModule() {
 
 // src/modules/shadow-verify/batch.ts
 import { existsSync as existsSync15, mkdirSync as mkdirSync10, rmSync as rmSync11, writeFileSync as writeFileSync10 } from "node:fs";
-import { dirname as dirname12, join as join17 } from "node:path";
+import { dirname as dirname12, join as join18 } from "node:path";
 
 // src/modules/workspace/manager.ts
-import { copyFileSync as copyFileSync2, existsSync as existsSync12, lstatSync as lstatSync5, mkdirSync as mkdirSync8, readdirSync as readdirSync4, rmSync as rmSync9, unlinkSync as unlinkSync2 } from "node:fs";
-import { dirname as dirname9, join as join13, resolve as resolve10, win32 } from "node:path";
+import { copyFileSync as copyFileSync2, existsSync as existsSync12, lstatSync as lstatSync5, mkdirSync as mkdirSync8, readdirSync as readdirSync5, rmSync as rmSync9, unlinkSync as unlinkSync2 } from "node:fs";
+import { dirname as dirname9, join as join14, resolve as resolve10, win32 } from "node:path";
 
 // src/modules/workspace/git-local.ts
 import { execFile as execFile6 } from "node:child_process";
@@ -11534,7 +12210,7 @@ import {
   writeFileSync as writeFileSync5
 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname6, join as join7, resolve as resolve5 } from "node:path";
+import { dirname as dirname6, join as join8, resolve as resolve5 } from "node:path";
 
 // src/modules/workspace/lock.ts
 import { createHash, randomBytes as randomBytes4 } from "node:crypto";
@@ -11543,7 +12219,7 @@ import {
   lstatSync,
   mkdirSync as mkdirSync3,
   readFileSync as readFileSync4,
-  readdirSync,
+  readdirSync as readdirSync2,
   renameSync as renameSync3,
   rmSync as rmSync3,
   rmdirSync,
@@ -11551,7 +12227,7 @@ import {
   writeFileSync as writeFileSync3
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname4, isAbsolute as isAbsolute2, join as join5, relative, resolve as resolve4 } from "node:path";
+import { dirname as dirname4, isAbsolute as isAbsolute2, join as join6, relative, resolve as resolve4 } from "node:path";
 
 // src/modules/workspace/types.ts
 var SWARM_WORKTREE_DIR = ".dsh-swarm";
@@ -11584,12 +12260,12 @@ function resolveManagedWorktreeRoots(rootCwd) {
   const hash = createHash("sha256").update(resolvedRootCwd).digest("hex").slice(0, 16);
   return {
     rootCwd: resolvedRootCwd,
-    nativeWtRoot: join5(cacheBase, "dsh-swarm", "wt", hash)
+    nativeWtRoot: join6(cacheBase, "dsh-swarm", "wt", hash)
   };
 }
 function resolveWorktreesBaseDir(rootCwd) {
   const roots = resolveManagedWorktreeRoots(rootCwd);
-  return roots.nativeWtRoot !== null ? join5(roots.nativeWtRoot, WORKTREES_SUBDIR) : join5(roots.rootCwd, SWARM_WORKTREE_DIR, WORKTREES_SUBDIR);
+  return roots.nativeWtRoot !== null ? join6(roots.nativeWtRoot, WORKTREES_SUBDIR) : join6(roots.rootCwd, SWARM_WORKTREE_DIR, WORKTREES_SUBDIR);
 }
 async function withRepoLock(rootCwd, fn) {
   const key = cmpPath(resolve4(rootCwd));
@@ -11737,7 +12413,7 @@ function removeEmptyParentDirs(rootCwd, filePath) {
       break;
     }
     try {
-      if (readdirSync(dir).length > 0) break;
+      if (readdirSync2(dir).length > 0) break;
       rmdirSync(dir);
     } catch {
       break;
@@ -11747,28 +12423,28 @@ function removeEmptyParentDirs(rootCwd, filePath) {
 }
 
 // src/modules/workspace/manifest.ts
-import { existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
-import { dirname as dirname5, join as join6 } from "node:path";
+import { existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync5, readdirSync as readdirSync3, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { dirname as dirname5, join as join7 } from "node:path";
 function manifestPath(rootCwd, workerName) {
   assertSafeWorktreeName(workerName);
-  return join6(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_MANIFEST_PREFIX}${workerName}.json`);
+  return join7(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_MANIFEST_PREFIX}${workerName}.json`);
 }
 function baseSnapshotDir(rootCwd, workerName) {
   assertSafeWorktreeName(workerName);
-  return join6(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_BASE_PREFIX}${workerName}`);
+  return join7(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_BASE_PREFIX}${workerName}`);
 }
 function baseSnapshotFile(rootCwd, workerName, sha256) {
-  return join6(baseSnapshotDir(rootCwd, workerName), sha256);
+  return join7(baseSnapshotDir(rootCwd, workerName), sha256);
 }
 function slotRegistryPath(rootCwd) {
-  return join6(rootCwd, SWARM_WORKTREE_DIR, SLOT_REGISTRY_FILE);
+  return join7(rootCwd, SWARM_WORKTREE_DIR, SLOT_REGISTRY_FILE);
 }
 function rollbacksDir(rootCwd) {
-  return join6(rootCwd, SWARM_WORKTREE_DIR, ROLLBACKS_SUBDIR);
+  return join7(rootCwd, SWARM_WORKTREE_DIR, ROLLBACKS_SUBDIR);
 }
 function rollbackBundleDir(rootCwd, landId) {
   assertSafeLandId(landId);
-  return join6(rollbacksDir(rootCwd), landId);
+  return join7(rollbacksDir(rootCwd), landId);
 }
 function readUntrackedManifest(rootCwd, workerName) {
   if (!SAFE_WORKTREE_NAME_RE.test(workerName)) return void 0;
@@ -11859,7 +12535,7 @@ function deleteSlotEntry(rootCwd, slotName) {
 }
 function readRollbackManifest(rootCwd, landId) {
   if (!SAFE_LAND_ID_RE.test(landId)) return void 0;
-  const file = join6(rollbackBundleDir(rootCwd, landId), "manifest.json");
+  const file = join7(rollbackBundleDir(rootCwd, landId), "manifest.json");
   if (!existsSync6(file)) return void 0;
   try {
     return JSON.parse(readFileSync5(file, "utf8"));
@@ -11870,7 +12546,7 @@ function readRollbackManifest(rootCwd, landId) {
 function writeRollbackManifest(rootCwd, manifest) {
   const dir = rollbackBundleDir(rootCwd, manifest.landId);
   mkdirSync4(dir, { recursive: true });
-  writeFileAtomic(join6(dir, "manifest.json"), Buffer.from(JSON.stringify(manifest, null, 2), "utf8"));
+  writeFileAtomic(join7(dir, "manifest.json"), Buffer.from(JSON.stringify(manifest, null, 2), "utf8"));
 }
 function toRollbackEntry(manifest) {
   return {
@@ -11886,7 +12562,7 @@ function listRollbackEntries(rootCwd) {
   const base = rollbacksDir(rootCwd);
   if (!existsSync6(base)) return [];
   const out = [];
-  for (const entry of readdirSync2(base, { withFileTypes: true })) {
+  for (const entry of readdirSync3(base, { withFileTypes: true })) {
     if (!entry.isDirectory() || !SAFE_LAND_ID_RE.test(entry.name)) continue;
     const manifest = readRollbackManifest(rootCwd, entry.name);
     if (manifest !== void 0) out.push(toRollbackEntry(manifest));
@@ -11961,8 +12637,8 @@ async function runGitBinary(cwd, args, env) {
   });
 }
 async function withTempGitIndex(workspacePath, fn) {
-  const tmpDir = mkdtempSync(join7(tmpdir2(), "dsh-swarm-idx-"));
-  const tmpIndex = join7(tmpDir, "index");
+  const tmpDir = mkdtempSync(join8(tmpdir2(), "dsh-swarm-idx-"));
+  const tmpIndex = join8(tmpDir, "index");
   try {
     const idxRes = await runGit(workspacePath, ["rev-parse", "--git-path", "index"]);
     if (idxRes.code === 0 && idxRes.stdout.trim().length > 0) {
@@ -12007,8 +12683,8 @@ async function ensureGitExclude(rootCwd) {
   const res = await runGit(rootCwd, ["rev-parse", "--git-common-dir"]);
   if (res.code !== 0) return;
   const gitCommonDir = resolve5(rootCwd, res.stdout.trim());
-  const infoDir = join7(gitCommonDir, "info");
-  const excludePath = join7(infoDir, "exclude");
+  const infoDir = join8(gitCommonDir, "info");
+  const excludePath = join8(infoDir, "exclude");
   mkdirSync5(infoDir, { recursive: true });
   const existing = existsSync7(excludePath) ? readFileSync6(excludePath, "utf8") : "";
   const lines = existing.split(/\r?\n/).map((l) => l.trim());
@@ -12057,8 +12733,8 @@ async function copySmallUntrackedFiles(rootCwd, targetDir, onCopied) {
     const relPosix = toPosixRel(item);
     if (relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`) || relPosix === SWARM_WORKTREE_DIR) continue;
     if (relPosix === "node_modules" || relPosix.startsWith("node_modules/") || relPosix.includes("/node_modules/")) continue;
-    const srcFile = join7(rootCwd, item);
-    const dstFile = join7(targetDir, item);
+    const srcFile = join8(rootCwd, item);
+    const dstFile = join8(targetDir, item);
     try {
       const st = lstatSync2(srcFile);
       if (!st.isFile() || st.size > MAX_UNTRACKED_COPY_BYTES) continue;
@@ -12107,13 +12783,13 @@ async function inspectWorktreeChanges(rootCwd, workerName, workspacePath, explic
       if (relPosix === SWARM_WORKTREE_DIR || relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`)) continue;
       const initialHash = copiedHashes[relPosix];
       if (initialHash === void 0) {
-        if (manifest === void 0 && existsSync7(join7(rootCwd, item))) {
+        if (manifest === void 0 && existsSync7(join8(rootCwd, item))) {
           modifiedPreExisting.push(item);
         } else {
           brandNewToStage.push(item);
         }
       } else {
-        const currentWtHash = sha256File(join7(workspacePath, item));
+        const currentWtHash = sha256File(join8(workspacePath, item));
         if (currentWtHash !== void 0 && currentWtHash !== initialHash) {
           modifiedPreExisting.push(item);
         }
@@ -12139,7 +12815,7 @@ async function stageBrandNewInTempIndex(workspacePath, indexEnv, brandNewToStage
 import { createHash as createHash2, randomBytes as randomBytes5 } from "node:crypto";
 import { lstatSync as lstatSync3, mkdtempSync as mkdtempSync2, readFileSync as readFileSync7, rmSync as rmSync6 } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join8, resolve as resolve7 } from "node:path";
+import { join as join9, resolve as resolve7 } from "node:path";
 
 // src/modules/workspace/tar.ts
 import { chmodSync as chmodSync2, mkdirSync as mkdirSync6, writeFileSync as writeFileSync6 } from "node:fs";
@@ -12338,7 +13014,7 @@ async function collectSmallUntrackedEntries(rootCwd) {
   for (const raw of listRes.stdout.toString("utf8").split("\0").filter(Boolean)) {
     const safeRel = validateSafeArchiveRelPosix(raw);
     if (!safeRel) continue;
-    const abs = join8(rootCwd, safeRel);
+    const abs = join9(rootCwd, safeRel);
     try {
       const st = lstatSync3(abs);
       if (!st.isFile() || st.size > MAX_UNTRACKED_COPY_BYTES) continue;
@@ -12386,8 +13062,8 @@ async function createWslExt4Worktree(params) {
   }
   if (!hasBase) {
     const tmpRef = `refs/dsh-swarm/tmp-bundle-${randomBytes5(4).toString("hex")}`;
-    const bundleDir = mkdtempSync2(join8(tmpdir3(), "dsh-wsl-bundle-"));
-    const bundleWinPath = join8(bundleDir, "sync.bundle");
+    const bundleDir = mkdtempSync2(join9(tmpdir3(), "dsh-wsl-bundle-"));
+    const bundleWinPath = join9(bundleDir, "sync.bundle");
     try {
       const upd = await runGitBinary(params.rootCwd, ["update-ref", tmpRef, baseSha]);
       if (upd.code !== 0) {
@@ -12736,7 +13412,7 @@ async function removeWslExt4Worktree(params) {
 // src/modules/workspace/merge.ts
 import { existsSync as existsSync8, mkdtempSync as mkdtempSync3, readFileSync as readFileSync8, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync7 } from "node:fs";
 import { tmpdir as tmpdir4 } from "node:os";
-import { join as join9 } from "node:path";
+import { join as join10 } from "node:path";
 function normalizeIncludeSet(rootCwd, includeFiles) {
   if (includeFiles === void 0) return { ok: true, set: void 0 };
   const set = /* @__PURE__ */ new Set();
@@ -12755,9 +13431,9 @@ async function mergeTextThreeWay(tmpDir, counter, relPosix, curBuf, baseBuf, wtB
   const wtLf = wtBuf.toString("utf8").replace(/\r\n/g, "\n");
   if (curLf === baseLf) return { ok: true, buf: wtBuf };
   if (curLf === wtLf) return { ok: true, buf: curBuf };
-  const curTmp = join9(tmpDir, `cur-${counter}`);
-  const baseTmp = join9(tmpDir, `base-${counter}`);
-  const wtTmp = join9(tmpDir, `wt-${counter}`);
+  const curTmp = join10(tmpDir, `cur-${counter}`);
+  const baseTmp = join10(tmpDir, `base-${counter}`);
+  const wtTmp = join10(tmpDir, `wt-${counter}`);
   writeFileSync7(curTmp, curLf, "utf8");
   writeFileSync7(baseTmp, baseLf, "utf8");
   writeFileSync7(wtTmp, wtLf, "utf8");
@@ -12799,7 +13475,7 @@ function rewriteNoIndexDiffHeaders(rawDiff, relPosix) {
   }).join("\n");
 }
 async function planDeleteOp(baseRepoCwd, baseSha, targetDir, oldPosix, relPosix) {
-  const dstPath = join9(targetDir, relPosix);
+  const dstPath = join10(targetDir, relPosix);
   if (!existsSync8(dstPath)) return { ok: true, shouldDelete: false };
   const baseShow = await runGitBinary(baseRepoCwd, ["show", `${baseSha}:${oldPosix}`]);
   if (baseShow.code !== 0) {
@@ -12818,7 +13494,7 @@ async function planDeleteOp(baseRepoCwd, baseSha, targetDir, oldPosix, relPosix)
   return { ok: true, shouldDelete: true };
 }
 async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix, wtBuf, wtMode, initialHash, tmpDir, nextCounter, writes, appliedSet, missingHashReject) {
-  const dstPath = join9(targetDir, relPosix);
+  const dstPath = join10(targetDir, relPosix);
   if (!existsSync8(dstPath)) {
     if (initialHash !== void 0) {
       return { ok: false, summary: `未跟踪文件并发冲突：${relPosix}`, conflict: `3-way 合并冲突：主工作树已删除 ${relPosix}，而工作树修改了它` };
@@ -12861,13 +13537,13 @@ async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix,
   return { ok: true };
 }
 async function planWriteOp(baseRepoCwd, baseSha, targetDir, workerName, opCode, oldPosix, relPosix, wtBuf, wtMode, includeSet, tmpDir, nextCounter, writes, deletes, appliedSet, onRenameDeleteOld, labelPrefix = "") {
-  const dstPath = join9(targetDir, relPosix);
+  const dstPath = join10(targetDir, relPosix);
   if (opCode === "A" && !existsSync8(dstPath)) {
     writes.set(relPosix, { buf: wtBuf, mode: wtMode });
     appliedSet.add(relPosix);
     return { ok: true };
   }
-  const oldDstPath = join9(targetDir, oldPosix);
+  const oldDstPath = join10(targetDir, oldPosix);
   const curSrcPath = existsSync8(dstPath) ? dstPath : opCode === "R" && existsSync8(oldDstPath) ? oldDstPath : dstPath;
   const curExists = existsSync8(curSrcPath);
   if (opCode !== "A" && !curExists) {
@@ -12938,8 +13614,8 @@ async function computeWslMergePlan(rootCwd, targetDir, workerName, wslHandle, ma
   if (includeSet !== void 0 && includeSet.size === 0) {
     return { ok: true, baseSha, writes: /* @__PURE__ */ new Map(), deletes: [], appliedFiles: [], wtHashes: {} };
   }
-  const stagingDir = mkdtempSync3(join9(tmpdir4(), "dsh-wsl-stage-"));
-  const tmpDir = mkdtempSync3(join9(tmpdir4(), "dsh-swarm-merge-"));
+  const stagingDir = mkdtempSync3(join10(tmpdir4(), "dsh-wsl-stage-"));
+  const tmpDir = mkdtempSync3(join10(tmpdir4(), "dsh-swarm-merge-"));
   const writes = /* @__PURE__ */ new Map();
   const deletes = [];
   const appliedSet = /* @__PURE__ */ new Set();
@@ -12975,7 +13651,7 @@ async function computeWslMergePlan(rootCwd, targetDir, workerName, wslHandle, ma
         }
         continue;
       }
-      const stagedFile = join9(stagingDir, relPosix);
+      const stagedFile = join10(stagingDir, relPosix);
       let wtBuf;
       try {
         wtBuf = readFileSync8(stagedFile);
@@ -13028,7 +13704,7 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
       const msg = nsRes.stderr.trim() || "git diff --name-status failed";
       return { ok: false, summary: `读取工作树变更清单失败：${msg}`, conflict: msg };
     }
-    const tmpDir = mkdtempSync3(join9(tmpdir4(), "dsh-swarm-merge-"));
+    const tmpDir = mkdtempSync3(join10(tmpdir4(), "dsh-swarm-merge-"));
     const writes = /* @__PURE__ */ new Map();
     const deletes = [];
     const appliedSet = /* @__PURE__ */ new Set();
@@ -13066,7 +13742,7 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
           }
           continue;
         }
-        const wtFilePath = join9(workspacePath, relPosix);
+        const wtFilePath = join10(workspacePath, relPosix);
         let wtBuf;
         try {
           wtBuf = readFileSync8(wtFilePath);
@@ -13079,7 +13755,7 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
       for (const relItem of prep.modifiedPreExisting) {
         const relPosix = toPosixRel(relItem);
         if (includeSet !== void 0 && !includeSet.has(relPosix)) continue;
-        const wtFilePath = join9(workspacePath, relItem);
+        const wtFilePath = join10(workspacePath, relItem);
         let wtBuf;
         try {
           wtBuf = readFileSync8(wtFilePath);
@@ -13103,12 +13779,12 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
 import {
   existsSync as existsSync9,
   lstatSync as lstatSync4,
-  readdirSync as readdirSync3,
+  readdirSync as readdirSync4,
   rmdirSync as rmdirSync2,
   symlinkSync,
   unlinkSync
 } from "node:fs";
-import { dirname as dirname8, join as join10, resolve as resolve8 } from "node:path";
+import { dirname as dirname8, join as join11, resolve as resolve8 } from "node:path";
 var PLATFORM_BINARY_PKG_RE = /^(win32|linux|darwin|freebsd|android|sunos|openbsd|netbsd)-(x64|arm64|ia32|arm|ppc64|s390x|loong64|riscv64)/i;
 var SKIP_SCAN_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
@@ -13127,11 +13803,11 @@ function isNodeModulesPlatformCompatible(nmDir) {
   const targetTriple = `${process.platform}-${process.arch}`.toLowerCase();
   const nativeScopes = ["@esbuild", "@swc", "@rollup"];
   for (const scope of nativeScopes) {
-    const scopeDir = join10(nmDir, scope);
+    const scopeDir = join11(nmDir, scope);
     if (!existsSync9(scopeDir)) continue;
     let entries;
     try {
-      entries = readdirSync3(scopeDir);
+      entries = readdirSync4(scopeDir);
     } catch {
       continue;
     }
@@ -13145,19 +13821,19 @@ function isNodeModulesPlatformCompatible(nmDir) {
 function discoverNodeModulesDirs(rootCwd, maxDepth = MAX_NODE_MODULES_DEPTH) {
   const found = [];
   const walk = (dir, relPrefix, depth) => {
-    if (existsSync9(join10(dir, "node_modules"))) {
+    if (existsSync9(join11(dir, "node_modules"))) {
       found.push(relPrefix ? `${relPrefix}/node_modules` : "node_modules");
     }
     if (depth >= maxDepth) return;
     let entries;
     try {
-      entries = readdirSync3(dir, { encoding: "utf8" });
+      entries = readdirSync4(dir, { encoding: "utf8" });
     } catch {
       return;
     }
     for (const entryName of entries) {
       if (SKIP_SCAN_DIRS.has(entryName)) continue;
-      const fullPath = join10(dir, entryName);
+      const fullPath = join11(dir, entryName);
       let st;
       try {
         st = lstatSync4(fullPath);
@@ -13176,9 +13852,9 @@ function linkCompatibleNodeModules(rootCwd, targetDir) {
   const linkType = process.platform === "win32" ? "junction" : "dir";
   const nmDirs = discoverNodeModulesDirs(rootCwd, MAX_NODE_MODULES_DEPTH);
   for (const relNm of nmDirs) {
-    const srcNm = join10(rootCwd, relNm);
+    const srcNm = join11(rootCwd, relNm);
     if (!isNodeModulesPlatformCompatible(srcNm)) continue;
-    const dstNm = join10(targetDir, relNm);
+    const dstNm = join11(targetDir, relNm);
     if (!existsSync9(dirname8(dstNm)) || lstatExists(dstNm)) continue;
     try {
       symlinkSync(srcNm, dstNm, linkType);
@@ -13212,7 +13888,7 @@ function findShallowNodeModulesLinks(targetDir, maxDepth = MAX_NODE_MODULES_DEPT
   const found = [];
   const walk = (dir, relPrefix, depth) => {
     try {
-      if (lstatSync4(join10(dir, "node_modules")).isSymbolicLink()) {
+      if (lstatSync4(join11(dir, "node_modules")).isSymbolicLink()) {
         found.push(relPrefix ? `${relPrefix}/node_modules` : "node_modules");
       }
     } catch {
@@ -13220,13 +13896,13 @@ function findShallowNodeModulesLinks(targetDir, maxDepth = MAX_NODE_MODULES_DEPT
     if (depth >= maxDepth) return;
     let entries;
     try {
-      entries = readdirSync3(dir, { encoding: "utf8" });
+      entries = readdirSync4(dir, { encoding: "utf8" });
     } catch {
       return;
     }
     for (const entryName of entries) {
       if (entryName === "node_modules" || entryName === ".git" || entryName === SWARM_WORKTREE_DIR) continue;
-      const fullPath = join10(dir, entryName);
+      const fullPath = join11(dir, entryName);
       let st;
       try {
         st = lstatSync4(fullPath);
@@ -13263,7 +13939,7 @@ function unlinkAllWorktreeLinks(targetDir, recordedLinks) {
 
 // src/modules/workspace/preview.ts
 import { existsSync as existsSync10, readFileSync as readFileSync9 } from "node:fs";
-import { join as join11, resolve as resolve9 } from "node:path";
+import { join as join12, resolve as resolve9 } from "node:path";
 function emptyPreviewFailure(workerName, baseSha, summary, conflict) {
   return {
     ok: false,
@@ -13394,7 +14070,7 @@ async function executePreviewLand(rootCwd, workerName, workspacePath, explicitBa
     for (const relItem of prep.modifiedPreExisting) {
       const posix = toPosixRel(relItem);
       if (includeSet !== void 0 && !includeSet.has(posix)) continue;
-      const isMod = existsSync10(join11(rootCwd, relItem));
+      const isMod = existsSync10(join12(rootCwd, relItem));
       if (isMod) modifiedSet.add(posix);
       else addedSet.add(posix);
       pushEntry(isMod ? "M" : "A", posix);
@@ -13461,10 +14137,10 @@ async function executeGetFileDiff(rootCwd, workerName, workspacePath, filePath, 
   const prep = await inspectWorktreeChanges(rootCwd, workerName, workspacePath, explicitBaseSha);
   if (!prep.ok) return { ok: false, workerName, filePath: relPosix, diff: "", truncated: false, error: prep.conflict };
   if (prep.modifiedPreExisting.some((p) => toPosixRel(p) === relPosix)) {
-    const wtFile = join11(workspacePath, relPosix);
+    const wtFile = join12(workspacePath, relPosix);
     const initialHash = prep.manifest?.files[relPosix];
     const snapPath = initialHash !== void 0 ? baseSnapshotFile(rootCwd, workerName, initialHash) : "";
-    const basePath = snapPath && existsSync10(snapPath) ? snapPath : existsSync10(join11(rootCwd, relPosix)) ? join11(rootCwd, relPosix) : "";
+    const basePath = snapPath && existsSync10(snapPath) ? snapPath : existsSync10(join12(rootCwd, relPosix)) ? join12(rootCwd, relPosix) : "";
     if (!basePath) {
       return { ok: false, workerName, filePath: relPosix, diff: "", truncated: false, error: `缺少基准快照，无法计算未跟踪文件 ${relPosix} 的差异` };
     }
@@ -13533,8 +14209,8 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
       const oldPosix = toPosixRel(op.oldPath);
       if (relPosix === SWARM_WORKTREE_DIR || relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`)) continue;
       if (relPosix === "node_modules" || relPosix.startsWith("node_modules/") || relPosix.includes("/node_modules/")) continue;
-      const rootDst = join11(resolvedRoot, relPosix);
-      const wtFile = join11(resolvedWt, relPosix);
+      const rootDst = join12(resolvedRoot, relPosix);
+      const wtFile = join12(resolvedWt, relPosix);
       if (op.code === "D") {
         if (landedWtHashes[relPosix] === "DELETED") continue;
         if (existsSync10(rootDst)) unlanded.add(relPosix);
@@ -13551,14 +14227,14 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
       } catch {
         unlanded.add(relPosix);
       }
-      if (op.code === "R" && oldPosix !== relPosix && landedWtHashes[oldPosix] !== "DELETED" && existsSync10(join11(resolvedRoot, oldPosix))) {
+      if (op.code === "R" && oldPosix !== relPosix && landedWtHashes[oldPosix] !== "DELETED" && existsSync10(join12(resolvedRoot, oldPosix))) {
         unlanded.add(oldPosix);
       }
     }
     for (const relItem of prep.modifiedPreExisting) {
       const relPosix = toPosixRel(relItem);
-      const rootDst = join11(resolvedRoot, relItem);
-      const wtFile = join11(resolvedWt, relItem);
+      const rootDst = join12(resolvedRoot, relItem);
+      const wtFile = join12(resolvedWt, relItem);
       const wtSig = sha256File(wtFile);
       if (wtSig !== void 0 && landedWtHashes[relPosix] === wtSig) continue;
       if (!existsSync10(rootDst)) {
@@ -13578,11 +14254,11 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
 
 // src/modules/workspace/rollback.ts
 import { existsSync as existsSync11, mkdirSync as mkdirSync7, readFileSync as readFileSync10, rmSync as rmSync8, writeFileSync as writeFileSync8 } from "node:fs";
-import { join as join12 } from "node:path";
+import { join as join13 } from "node:path";
 function restoreBundleEntries(rootCwd, bundleDir, entries) {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
-    const dstPath = join12(rootCwd, entry.relPath);
+    const dstPath = join13(rootCwd, entry.relPath);
     try {
       if (!entry.existed) {
         if (lstatExists(dstPath)) {
@@ -13590,7 +14266,7 @@ function restoreBundleEntries(rootCwd, bundleDir, entries) {
           removeEmptyParentDirs(rootCwd, dstPath);
         }
       } else if (entry.backupFile) {
-        const bakPath = join12(bundleDir, entry.backupFile);
+        const bakPath = join13(bundleDir, entry.backupFile);
         if (existsSync11(bakPath)) {
           writeFileAtomic(dstPath, readFileSync10(bakPath), entry.mode);
         }
@@ -13609,7 +14285,7 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
   const deleteSet = new Set(plan.deletes);
   const wtHashes = {};
   for (const [relPosix] of plannedWriteList) {
-    const wtHash = plan.wtHashes?.[relPosix] ?? (isWslRemote ? void 0 : sha256File(join12(workspacePath, relPosix)));
+    const wtHash = plan.wtHashes?.[relPosix] ?? (isWslRemote ? void 0 : sha256File(join13(workspacePath, relPosix)));
     if (wtHash !== void 0) wtHashes[relPosix] = wtHash;
   }
   for (const relPosix of deleteSet) {
@@ -13619,12 +14295,12 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
     let backupIdx = 0;
     const recordOriginal = (relPosix, deletedByLand, landedBuf) => {
       const safeRel = normalizeRepoRelativePath(rootCwd, relPosix);
-      const dstPath = join12(rootCwd, safeRel);
+      const dstPath = join13(rootCwd, safeRel);
       if (existsSync11(dstPath)) {
         const origBuf = readFileSync10(dstPath);
         const backupFile = `${backupIdx}.bak`;
         backupIdx += 1;
-        writeFileSync8(join12(bundleDir, backupFile), origBuf);
+        writeFileSync8(join13(bundleDir, backupFile), origBuf);
         bundleEntries.push({
           relPath: safeRel,
           existed: true,
@@ -13678,11 +14354,11 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
     for (const [relPosix, write] of plannedWriteList) {
       const rec = entryByPath.get(relPosix);
       if (rec) touched.push(rec);
-      writeFileAtomic(join12(rootCwd, relPosix), write.buf, write.mode);
+      writeFileAtomic(join13(rootCwd, relPosix), write.buf, write.mode);
     }
     for (const relPosix of deleteSet) {
       if (plan.writes.has(relPosix)) continue;
-      const dstPath = join12(rootCwd, relPosix);
+      const dstPath = join13(rootCwd, relPosix);
       const rec = entryByPath.get(relPosix);
       if (rec) touched.push(rec);
       if (existsSync11(dstPath)) {
@@ -13753,13 +14429,13 @@ function executeRollbackLand(rootCwd, landId) {
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err), "回滚包路径校验失败：");
     }
-    const dstPath = join12(rootCwd, safeRel);
+    const dstPath = join13(rootCwd, safeRel);
     if (!entry.existed) {
       if (existsSync11(dstPath) && entry.landedSha256 !== void 0 && sha256File(dstPath) !== entry.landedSha256) {
         return fail(`文件 ${safeRel} 在合入后已被修改，拒绝覆盖/删除以防破坏其他变更`);
       }
     } else {
-      if (!entry.backupFile || !SAFE_BACKUP_FILE_RE.test(entry.backupFile) || !existsSync11(join12(bundleDir, entry.backupFile))) {
+      if (!entry.backupFile || !SAFE_BACKUP_FILE_RE.test(entry.backupFile) || !existsSync11(join13(bundleDir, entry.backupFile))) {
         return fail(`回滚备份文件缺失或非法：${safeRel}`);
       }
       if (entry.deletedByLand) {
@@ -13781,7 +14457,7 @@ function executeRollbackLand(rootCwd, landId) {
   try {
     for (let i = manifest.entries.length - 1; i >= 0; i -= 1) {
       const entry = manifest.entries[i];
-      const dstPath = join12(rootCwd, entry.relPath);
+      const dstPath = join13(rootCwd, entry.relPath);
       if (!entry.existed) {
         if (existsSync11(dstPath)) {
           rmSync8(dstPath, { force: true });
@@ -13789,7 +14465,7 @@ function executeRollbackLand(rootCwd, landId) {
           removedFiles.push(entry.relPath);
         }
       } else if (entry.backupFile) {
-        writeFileAtomic(dstPath, readFileSync10(join12(bundleDir, entry.backupFile)), entry.mode);
+        writeFileAtomic(dstPath, readFileSync10(join13(bundleDir, entry.backupFile)), entry.mode);
         restoredFiles.push(entry.relPath);
       }
     }
@@ -13925,7 +14601,7 @@ var SwarmWorktreeManager = class {
       }
       const baseSha = snap.baseSha;
       mkdirSync8(dirname9(wtPath), { recursive: true });
-      if (slotName && lstatExists(wtPath) && existsSync12(join13(wtPath, ".git"))) {
+      if (slotName && lstatExists(wtPath) && existsSync12(join14(wtPath, ".git"))) {
         unlinkAllWorktreeLinks(wtPath);
         const resetRes = await runGit(wtPath, ["checkout", "--detach", "--force", baseSha]);
         const cleanRes = resetRes.code === 0 ? await runGit(wtPath, ["clean", "-fd"]) : resetRes;
@@ -14001,7 +14677,7 @@ var SwarmWorktreeManager = class {
       if (lstatExists(snapDir)) rmSync9(snapDir, { recursive: true, force: true });
       for (const [relPosix, hash] of Object.entries(created.copiedFiles)) {
         try {
-          const src = join13(rootCwd, relPosix);
+          const src = join14(rootCwd, relPosix);
           const dst = baseSnapshotFile(rootCwd, workerName, hash);
           if (existsSync12(src) && !existsSync12(dst)) {
             mkdirSync8(snapDir, { recursive: true });
@@ -14136,7 +14812,7 @@ var SwarmWorktreeManager = class {
         unlinkSync2(resolvedWt);
       } else {
         unlinkAllWorktreeLinks(resolvedWt, recordedLinks);
-        if (isPooledSlot && !opts?.forceDeleteSlotDir && existsSync12(join13(resolvedWt, ".git"))) {
+        if (isPooledSlot && !opts?.forceDeleteSlotDir && existsSync12(join14(resolvedWt, ".git"))) {
           await runGit(resolvedWt, ["checkout", "--detach", "--force", "HEAD"]);
           await runGit(resolvedWt, ["clean", "-fd"]);
           releaseSlot2(rootCwd, dirName, workerName);
@@ -14157,9 +14833,9 @@ var SwarmWorktreeManager = class {
   /** Remove stale worktrees, WSL2 ext4 mirrors, and orphaned manifests/snapshots. */
   async pruneOrphanedTrees(rootCwd, activeWorkspacePaths = /* @__PURE__ */ new Set(), options) {
     return withRepoLock(rootCwd, async () => {
-      const swarmDir = join13(rootCwd, SWARM_WORKTREE_DIR);
+      const swarmDir = join14(rootCwd, SWARM_WORKTREE_DIR);
       const roots = resolveManagedWorktreeRoots(rootCwd);
-      const hasGit = existsSync12(join13(rootCwd, ".git"));
+      const hasGit = existsSync12(join14(rootCwd, ".git"));
       const hasSwarmDir = existsSync12(swarmDir);
       const hasNativeWt = roots.nativeWtRoot !== null && existsSync12(resolve10(roots.nativeWtRoot, WORKTREES_SUBDIR));
       if (!hasGit && !hasSwarmDir && !hasNativeWt) {
@@ -14178,7 +14854,7 @@ var SwarmWorktreeManager = class {
       const survivingTreePaths = /* @__PURE__ */ new Set();
       for (const worktreesDir of wtDirs) {
         if (!existsSync12(worktreesDir)) continue;
-        for (const entry of readdirSync4(worktreesDir, { withFileTypes: true })) {
+        for (const entry of readdirSync5(worktreesDir, { withFileTypes: true })) {
           if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
           const childPath = resolve10(worktreesDir, entry.name);
           if (activeCmp.has(cmpPath(childPath))) {
@@ -14197,7 +14873,7 @@ var SwarmWorktreeManager = class {
         }
       }
       if (existsSync12(swarmDir)) {
-        for (const entry of readdirSync4(swarmDir, { withFileTypes: true })) {
+        for (const entry of readdirSync5(swarmDir, { withFileTypes: true })) {
           if (entry.isFile() && entry.name.startsWith(UNTRACKED_MANIFEST_PREFIX) && entry.name.endsWith(".json")) {
             const workerName = entry.name.slice(UNTRACKED_MANIFEST_PREFIX.length, -".json".length);
             if (!SAFE_WORKTREE_NAME_RE.test(workerName)) continue;
@@ -14224,7 +14900,7 @@ var SwarmWorktreeManager = class {
             const defaultTree = resolve10(resolveWorktreesBaseDir(rootCwd), workerName);
             if (!existsSync12(manifestPath(rootCwd, workerName)) && !activeCmp.has(cmpPath(defaultTree)) && !lstatExists(defaultTree)) {
               try {
-                rmSync9(join13(swarmDir, entry.name), { recursive: true, force: true });
+                rmSync9(join14(swarmDir, entry.name), { recursive: true, force: true });
               } catch {
               }
             }
@@ -14241,7 +14917,7 @@ var SwarmWorktreeManager = class {
 
 // src/modules/workspace/guard.ts
 import { lstatSync as lstatSync6, readlinkSync, realpathSync } from "node:fs";
-import { dirname as dirname10, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve11, win32 as win322 } from "node:path";
+import { dirname as dirname10, isAbsolute as isAbsolute3, join as join15, relative as relative2, resolve as resolve11, win32 as win322 } from "node:path";
 function canonicalizeTargetPath(workspaceRoot, rawPath, depth = 0) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error("dsh-swarm: symlink resolution depth exceeded");
@@ -14260,13 +14936,13 @@ function canonicalizeTargetPath(workspaceRoot, rawPath, depth = 0) {
     if (st !== void 0) {
       try {
         const real = realpathSync.native(cursor);
-        return normalizeSlashes(missing.length > 0 ? join14(real, ...missing.reverse()) : real);
+        return normalizeSlashes(missing.length > 0 ? join15(real, ...missing.reverse()) : real);
       } catch {
         if (st.isSymbolicLink()) {
           const linkTarget = readlinkSync(cursor);
           const resolvedLink = isAbsolute3(linkTarget) ? linkTarget : resolve11(dirname10(cursor), linkTarget);
           const canonicalLink = canonicalizeTargetPath(dirname10(cursor), resolvedLink, depth + 1);
-          return normalizeSlashes(missing.length > 0 ? join14(canonicalLink, ...missing.reverse()) : canonicalLink);
+          return normalizeSlashes(missing.length > 0 ? join15(canonicalLink, ...missing.reverse()) : canonicalLink);
         }
       }
     }
@@ -14366,10 +15042,10 @@ function createWorkspaceModule(options = {}) {
 
 // src/modules/shadow-verify/detect.ts
 import { existsSync as existsSync13, readFileSync as readFileSync11 } from "node:fs";
-import { join as join15 } from "node:path";
+import { join as join16 } from "node:path";
 function detectShadowVerifyCommand(projectDir) {
-  const pkgPath = join15(projectDir, "package.json");
-  const hasPnpmLock = existsSync13(join15(projectDir, "pnpm-lock.yaml"));
+  const pkgPath = join16(projectDir, "package.json");
+  const hasPnpmLock = existsSync13(join16(projectDir, "pnpm-lock.yaml"));
   const runner = hasPnpmLock ? "pnpm run" : "npm run";
   if (existsSync13(pkgPath)) {
     try {
@@ -14389,8 +15065,8 @@ function detectShadowVerifyCommand(projectDir) {
     } catch {
     }
   }
-  const tsconfigPath = join15(projectDir, "tsconfig.json");
-  const localTsc = join15(projectDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  const tsconfigPath = join16(projectDir, "tsconfig.json");
+  const localTsc = join16(projectDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
   if (existsSync13(tsconfigPath) && existsSync13(localTsc)) {
     return process.platform === "win32" ? `& "${localTsc}" --noEmit` : `"${localTsc}" --noEmit`;
   }
@@ -14398,8 +15074,8 @@ function detectShadowVerifyCommand(projectDir) {
 }
 
 // src/modules/shadow-verify/queue.ts
-import { existsSync as existsSync14, lstatSync as lstatSync7, mkdirSync as mkdirSync9, readdirSync as readdirSync5, rmSync as rmSync10, unlinkSync as unlinkSync3, writeFileSync as writeFileSync9 } from "node:fs";
-import { dirname as dirname11, join as join16, resolve as resolve12 } from "node:path";
+import { existsSync as existsSync14, lstatSync as lstatSync7, mkdirSync as mkdirSync9, readdirSync as readdirSync6, rmSync as rmSync10, unlinkSync as unlinkSync3, writeFileSync as writeFileSync9 } from "node:fs";
+import { dirname as dirname11, join as join17, resolve as resolve12 } from "node:path";
 var INTEGRATION_SUBDIR = "integration";
 var SWARM_DIR = ".dsh-swarm";
 var LOGS_SUBDIR = "logs";
@@ -14441,7 +15117,7 @@ async function withShadowLock(rootCwd, fn) {
 }
 function resolveShadowTreePath(rootCwd) {
   const roots = resolveManagedWorktreeRoots(rootCwd);
-  return roots.nativeWtRoot !== null ? join16(roots.nativeWtRoot, INTEGRATION_SUBDIR) : join16(roots.rootCwd, SWARM_DIR, INTEGRATION_SUBDIR);
+  return roots.nativeWtRoot !== null ? join17(roots.nativeWtRoot, INTEGRATION_SUBDIR) : join17(roots.rootCwd, SWARM_DIR, INTEGRATION_SUBDIR);
 }
 function emitShadowStatus(telemetry, events, rootSessionId, status) {
   if (!rootSessionId) return;
@@ -14465,22 +15141,22 @@ var WIN32_SYNTAX_RE = /(?:^|[\s"'=])[A-Za-z]:\\|\.(?:ps1|cmd|bat|exe)(?=[\s"']|$
 var USES_NODE_PM_RE = /(?:^|[\s;&|])(?:npm|pnpm|npx|vitest|tsc)(?=[\s;&|]|$)/i;
 var WIN32_NATIVE_PKG_RE = /(?:^|-)win32-/i;
 function hasWin32NativeNodeModules(rootCwd) {
-  const nmDir = join16(rootCwd, "node_modules");
+  const nmDir = join17(rootCwd, "node_modules");
   if (!existsSync14(nmDir)) return false;
   for (const scope of ["@esbuild", "@swc", "@rollup"]) {
-    const scopeDir = join16(nmDir, scope);
+    const scopeDir = join17(nmDir, scope);
     if (!existsSync14(scopeDir)) continue;
     try {
-      if (readdirSync5(scopeDir, { encoding: "utf8" }).some((entry) => WIN32_NATIVE_PKG_RE.test(entry))) {
+      if (readdirSync6(scopeDir, { encoding: "utf8" }).some((entry) => WIN32_NATIVE_PKG_RE.test(entry))) {
         return true;
       }
     } catch {
     }
   }
-  const binDir = join16(nmDir, ".bin");
+  const binDir = join17(nmDir, ".bin");
   if (existsSync14(binDir)) {
     try {
-      if (readdirSync5(binDir, { encoding: "utf8" }).some((entry) => entry.toLowerCase().endsWith(".cmd"))) {
+      if (readdirSync6(binDir, { encoding: "utf8" }).some((entry) => entry.toLowerCase().endsWith(".cmd"))) {
         return true;
       }
     } catch {
@@ -14525,7 +15201,7 @@ async function syncShadowTreeToRoot(rootCwd, shadowPath, headSha) {
     const snap = await snapshotTrackedWorkingTree(rootCwd, headSha);
     if (!snap.ok) return { ok: false, error: snap.reason };
     mkdirSync9(dirname11(shadowPath), { recursive: true });
-    if (lstatExists2(shadowPath) && existsSync14(join16(shadowPath, ".git"))) {
+    if (lstatExists2(shadowPath) && existsSync14(join17(shadowPath, ".git"))) {
       unlinkAllWorktreeLinks(shadowPath);
       const resetRes = await runGit(shadowPath, ["checkout", "--detach", "--force", snap.baseSha]);
       if (resetRes.code !== 0) await removeShadowWorktreeDir(rootCwd, shadowPath);
@@ -14605,7 +15281,7 @@ async function verifyAndLand(params) {
     defaultAgentEnv,
     wslAvailable
   });
-  const resolvedLogDir = logDir ?? join16(rootCwd, SWARM_DIR, LOGS_SUBDIR);
+  const resolvedLogDir = logDir ?? join17(rootCwd, SWARM_DIR, LOGS_SUBDIR);
   return withShadowLock(rootCwd, async () => {
     const pending = await worktrees.hasUnlandedChanges(rootCwd, member.name, member.workspacePath, member.baseSha);
     if (!pending.error && !pending.hasChanges) {
@@ -14657,13 +15333,13 @@ async function verifyAndLand(params) {
     }
     try {
       for (const [relPosix, write] of mergePlan.writes.entries()) {
-        const dst = join16(shadowPath, relPosix);
+        const dst = join17(shadowPath, relPosix);
         mkdirSync9(dirname11(dst), { recursive: true });
         writeFileSync9(dst, write.buf);
       }
       for (const relPosix of mergePlan.deletes) {
         if (mergePlan.writes.has(relPosix)) continue;
-        const dst = join16(shadowPath, relPosix);
+        const dst = join17(shadowPath, relPosix);
         if (existsSync14(dst)) rmSync10(dst, { force: true });
       }
     } catch (err) {
@@ -14904,7 +15580,7 @@ async function verifyAndLandBatch(params) {
     const namesText = pendingMembers.map((m) => m.name).join(", ");
     const startedAt = Date.now();
     const shadowPath = resolveShadowTreePath(rootCwd);
-    const resolvedLogDir = logDir ?? join17(rootCwd, SWARM_DIR, LOGS_SUBDIR);
+    const resolvedLogDir = logDir ?? join18(rootCwd, SWARM_DIR, LOGS_SUBDIR);
     emitShadowStatus(telemetry, events, rootSessionId, {
       member: batchLabel,
       phase: "applying",
@@ -14964,13 +15640,13 @@ async function verifyAndLandBatch(params) {
       totalChanges += mergePlan.writes.size + mergePlan.deletes.length;
       try {
         for (const [relPosix, write] of mergePlan.writes.entries()) {
-          const dst = join17(shadowPath, relPosix);
+          const dst = join18(shadowPath, relPosix);
           mkdirSync10(dirname12(dst), { recursive: true });
           writeFileSync10(dst, write.buf);
         }
         for (const relPosix of mergePlan.deletes) {
           if (mergePlan.writes.has(relPosix)) continue;
-          const dst = join17(shadowPath, relPosix);
+          const dst = join18(shadowPath, relPosix);
           if (existsSync15(dst)) rmSync11(dst, { force: true });
         }
       } catch (err) {
@@ -15296,8 +15972,11 @@ var EnvironmentProbeCache = class {
   }
 };
 
+// src/adapter/command-adapter.ts
+import { createUserMessage as createUserMessage3 } from "@deepseek-ai/dsh-llm";
+
 // src/adapter/tool-lessons.ts
-import { join as join18 } from "node:path";
+import { join as join19 } from "node:path";
 function formatRosterText(members, plan, headSeq) {
   const killedCount = members.filter((m) => m.state === "killed").length;
   const live = members.filter((m) => m.state !== "killed");
@@ -15505,7 +16184,7 @@ async function executeSingleMemberLand(ctxParams) {
     wslDistro: cfg.wslDistro,
     ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
     requirePwsh7: cfg.requirePwsh7,
-    logDir: join18(rootCwd, ".dsh-swarm", "logs")
+    logDir: join19(rootCwd, ".dsh-swarm", "logs")
   }) : await worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, {
     includeFiles,
     ...skipVerify ? { skippedVerify: true } : {}
@@ -15634,7 +16313,7 @@ async function executeSwarmLandAction(params) {
     wslDistro: cfg.wslDistro,
     ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
     requirePwsh7: cfg.requirePwsh7,
-    logDir: join18(rootCwd, ".dsh-swarm", "logs")
+    logDir: join19(rootCwd, ".dsh-swarm", "logs")
   });
   if (batchRes.ok) {
     const resultByWorker = /* @__PURE__ */ new Map();
@@ -16049,6 +16728,47 @@ async function executeSwarmToolAction(params) {
 }
 
 // src/adapter/command-adapter.ts
+function parseStartFlags(rawText) {
+  let mode = "swarm";
+  let preset;
+  let agent;
+  let force = false;
+  const tokens = rawText.trim() ? rawText.trim().split(/\s+/) : [];
+  const rest = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const lower = tok.toLowerCase();
+    if (lower === "--fast" || lower === "--mode=fast") mode = "fast";
+    else if (lower === "--boost" || lower === "--mode=boost") mode = "boost";
+    else if (lower === "--team" || lower === "--teamwork" || lower === "--mode=team" || lower === "--mode=teamwork") mode = "teamwork";
+    else if (lower === "--mode=swarm") mode = "swarm";
+    else if (lower === "--force") force = true;
+    else if (lower === "--preset" && i + 1 < tokens.length) {
+      const val = tokens[i + 1].trim();
+      if (val) preset = val;
+      i += 1;
+    } else if (lower.startsWith("--preset=")) {
+      const val = tok.slice("--preset=".length).trim();
+      if (val) preset = val;
+    } else if (lower === "--agent" && i + 1 < tokens.length) {
+      const val = tokens[i + 1].trim();
+      if (val) agent = val;
+      i += 1;
+    } else if (lower.startsWith("--agent=")) {
+      const val = tok.slice("--agent=".length).trim();
+      if (val) agent = val;
+    } else {
+      rest.push(tok);
+    }
+  }
+  return {
+    mode,
+    objective: rest.join(" ").trim(),
+    ...preset !== void 0 ? { preset } : {},
+    ...agent !== void 0 ? { agent } : {},
+    force
+  };
+}
 function parseHandoffInput(raw) {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "status" || trimmed === "状态") {
@@ -16075,52 +16795,36 @@ function parseHandoffInput(raw) {
     const m = /^(?:unland|rollback|撤销合入|回滚合入)\s+(\S+)$/i.exec(trimmed);
     return { subcommand: "unland", mode: "swarm", argument: (m?.[1] ?? "").trim() };
   }
-  let mode = "swarm";
-  let preset;
-  let agent;
-  const tokens = trimmed.split(/\s+/);
-  const rest = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    const lower = tok.toLowerCase();
-    if (lower === "--fast" || lower === "--mode=fast") mode = "fast";
-    else if (lower === "--boost" || lower === "--mode=boost") mode = "boost";
-    else if (lower === "--team" || lower === "--teamwork" || lower === "--mode=team" || lower === "--mode=teamwork") mode = "teamwork";
-    else if (lower === "--mode=swarm") mode = "swarm";
-    else if (lower === "--preset" && i + 1 < tokens.length) {
-      const val = tokens[i + 1].trim();
-      if (val) preset = val;
-      i += 1;
-    } else if (lower.startsWith("--preset=")) {
-      const val = tok.slice("--preset=".length).trim();
-      if (val) preset = val;
-    } else if (lower === "--agent" && i + 1 < tokens.length) {
-      const val = tokens[i + 1].trim();
-      if (val) agent = val;
-      i += 1;
-    } else if (lower.startsWith("--agent=")) {
-      const val = tok.slice("--agent=".length).trim();
-      if (val) agent = val;
-    } else {
-      rest.push(tok);
-    }
+  const autoMatch = /^auto(?:\s+(.*))?$/is.exec(trimmed);
+  if (autoMatch !== null) {
+    const parsedFlags2 = parseStartFlags(autoMatch[1] ?? "");
+    return {
+      subcommand: "auto",
+      mode: parsedFlags2.mode,
+      argument: parsedFlags2.objective,
+      ...parsedFlags2.preset !== void 0 ? { preset: parsedFlags2.preset } : {},
+      ...parsedFlags2.agent !== void 0 ? { agent: parsedFlags2.agent } : {},
+      ...parsedFlags2.force ? { force: true } : {}
+    };
   }
-  const objective = rest.join(" ").trim();
-  if (!objective) {
+  const parsedFlags = parseStartFlags(trimmed);
+  if (!parsedFlags.objective) {
     return {
       subcommand: "status",
-      mode,
+      mode: parsedFlags.mode,
       argument: "",
-      ...preset !== void 0 ? { preset } : {},
-      ...agent !== void 0 ? { agent } : {}
+      ...parsedFlags.preset !== void 0 ? { preset: parsedFlags.preset } : {},
+      ...parsedFlags.agent !== void 0 ? { agent: parsedFlags.agent } : {},
+      ...parsedFlags.force ? { force: true } : {}
     };
   }
   return {
     subcommand: "start",
-    mode,
-    argument: objective,
-    ...preset !== void 0 ? { preset } : {},
-    ...agent !== void 0 ? { agent } : {}
+    mode: parsedFlags.mode,
+    argument: parsedFlags.objective,
+    ...parsedFlags.preset !== void 0 ? { preset: parsedFlags.preset } : {},
+    ...parsedFlags.agent !== void 0 ? { agent: parsedFlags.agent } : {},
+    ...parsedFlags.force ? { force: true } : {}
   };
 }
 function modeLabelZh(mode) {
@@ -16286,7 +16990,36 @@ ${res.conflict}` : ""}` };
           const posts = await deps.store.readAllBoardPosts(agent.session, current.handoffId);
           return { kind: "success", text: renderMarkdownExport(current, posts) };
         }
+        case "auto":
         case "start": {
+          if (parsed.subcommand === "auto" && !parsed.argument) {
+            return { kind: "error", text: "用法：`/swarm auto <任务目标>`（零 Token 启发式评估：复杂任务开蜂群，简单任务直走单代理）。" };
+          }
+          const isExplicitAuto = parsed.subcommand === "auto";
+          const shouldEval = deps.evaluateAutoDispatch !== void 0 && (isExplicitAuto || parsed.force !== true && parsed.mode !== "boost" && parsed.mode !== "teamwork");
+          if (shouldEval && deps.evaluateAutoDispatch !== void 0) {
+            const evalRes = deps.evaluateAutoDispatch({
+              prompt: parsed.argument,
+              cwd: agent.session.header.cwd ?? process.cwd(),
+              ...isExplicitAuto ? { modeOverride: "auto" } : {},
+              force: parsed.force === true,
+              fromHandoff: !isExplicitAuto
+            });
+            const shouldDowngrade = isExplicitAuto ? !evalRes.decision.shouldUseSwarm : evalRes.mode === "auto" && evalRes.decision.downgradedFromHandoff === true && !evalRes.decision.shouldUseSwarm;
+            if (shouldDowngrade) {
+              deps.suppressNextChatCheck?.(agent.id);
+              queueMicrotask(() => {
+                agent.followup(createUserMessage3({
+                  content: [{ type: "text", text: parsed.argument }],
+                  source: { kind: "user" }
+                }));
+              });
+              return {
+                kind: "success",
+                text: `自动调度识别为轻量任务（评分 ${evalRes.decision.score}/100 · ${evalRes.decision.savingsHint}），直走单代理以省钱提速（加 \`--force\` 可强制启动蜂群）。`
+              };
+            }
+          }
           if (parsed.preset) {
             await deps.router.applyRoutingPreset(parsed.preset, void 0, false);
           }
@@ -16319,7 +17052,7 @@ ${res.conflict}` : ""}` };
       };
     }
   };
-  const hint = "<任务目标> | status | pause | resume [说明] | cancel | land/合入 <成员> | unland/撤销合入 <landId> | export";
+  const hint = "<任务目标> | auto <任务> | status | pause | resume [说明] | cancel | land/合入 <成员> | unland/撤销合入 <landId> | export";
   const disposeHandoff = ctx.commands.register({
     name: "handoff",
     description: "启动自主多智能体协作（Git 工作树 + 唤醒 + 公共板 + LLMnotBook 兼容）",
@@ -16598,7 +17331,8 @@ function registerRuntimeActions(actions, deps) {
         modelAllowlist: routing.modelAllowlist,
         externalAgentsEnabled: cfgNow.externalAgentsEnabled !== false,
         defaultAgentEnv,
-        effectiveDefaultEnv
+        effectiveDefaultEnv,
+        autoDispatch: deps.autoDispatch.getEffectiveConfig()
       };
       return reply;
     }
@@ -16758,6 +17492,127 @@ function registerRuntimeActions(actions, deps) {
         wsl: envState.wsl,
         pwsh: envState.pwsh,
         probedAt: Date.now()
+      };
+      return reply;
+    }
+  }, regOpts));
+  disposers.push(actions.define({
+    name: "autoDispatch.evaluate",
+    auth: "owner",
+    bindings: { rpc: "evaluateAutoDispatch" },
+    handler(raw) {
+      const args = asPayloadRecord(raw);
+      const prompt = capText(args.prompt, 16384);
+      if (prompt === void 0) {
+        throw SwarmActionError.badRequest("prompt 必须为非空字符串");
+      }
+      const modeArg = args.mode;
+      if (modeArg !== void 0 && modeArg !== "off" && modeArg !== "suggest" && modeArg !== "auto") {
+        throw SwarmActionError.badRequest("mode 必须为 'off'、'suggest' 或 'auto'");
+      }
+      const thresholdArg = args.threshold;
+      if (thresholdArg !== void 0 && (typeof thresholdArg !== "number" || !Number.isFinite(thresholdArg) || thresholdArg < 0 || thresholdArg > 100)) {
+        throw SwarmActionError.badRequest("threshold 必须为 0–100 的有效数字");
+      }
+      const sessionIdOpt = parseSessionIdOpt(args.sessionId) ?? void 0;
+      const resolvedSession = sessionIdOpt !== void 0 ? deps.resolveSession(sessionIdOpt).session : void 0;
+      let safeCwdArg;
+      if (args.cwd !== void 0) {
+        if (typeof args.cwd !== "string" || args.cwd.includes("\0")) {
+          throw SwarmActionError.badRequest("cwd 必须为不含 NUL 字节的有效路径字符串");
+        }
+        const trimmedCwd = args.cwd.trim();
+        if (trimmedCwd.length > 1024) {
+          throw SwarmActionError.badRequest("cwd 长度超出限制（<=1024）");
+        }
+        if (trimmedCwd.startsWith("\\\\") || trimmedCwd.startsWith("//")) {
+          throw SwarmActionError.badRequest("cwd 禁止使用 UNC 网络路径");
+        }
+        if (trimmedCwd.length > 0) {
+          safeCwdArg = trimmedCwd;
+        }
+      }
+      const cwd = resolvedSession?.header.cwd ?? safeCwdArg;
+      const force = args.force === true;
+      const fromHandoff = args.fromHandoff === true;
+      const effectiveMode = modeArg ?? deps.autoDispatch.getEffectiveConfig().mode;
+      const decision = deps.autoDispatch.evaluate({
+        prompt,
+        ...sessionIdOpt !== void 0 ? { sessionId: sessionIdOpt } : {},
+        ...cwd !== void 0 ? { cwd } : {},
+        ...modeArg !== void 0 ? { modeOverride: modeArg } : {},
+        ...thresholdArg !== void 0 ? { thresholdOverride: Math.round(thresholdArg) } : {},
+        force,
+        fromHandoff,
+        source: "rpc"
+      });
+      const reply = { ok: true, mode: effectiveMode, decision };
+      return reply;
+    }
+  }, regOpts));
+  disposers.push(actions.define({
+    name: "autoDispatch.setMode",
+    auth: "owner",
+    bindings: { rpc: "setAutoDispatchMode" },
+    async handler(raw) {
+      const args = asPayloadRecord(raw);
+      const modeArg = args.mode;
+      if (modeArg !== "off" && modeArg !== "suggest" && modeArg !== "auto") {
+        throw SwarmActionError.badRequest("mode 必须为 'off'、'suggest' 或 'auto'");
+      }
+      if (args.threshold !== void 0 && (typeof args.threshold !== "number" || !Number.isFinite(args.threshold) || args.threshold < 0 || args.threshold > 100)) {
+        throw SwarmActionError.badRequest("threshold 必须为 0–100 的有效数字");
+      }
+      if (args.escalationEnabled !== void 0 && typeof args.escalationEnabled !== "boolean") {
+        throw SwarmActionError.badRequest("escalationEnabled 必须为布尔值");
+      }
+      if (args.escalationContextTokens !== void 0 && (typeof args.escalationContextTokens !== "number" || !Number.isFinite(args.escalationContextTokens) || args.escalationContextTokens < 0)) {
+        throw SwarmActionError.badRequest("escalationContextTokens 必须为非负整数");
+      }
+      if (args.escalationTestFailures !== void 0 && (typeof args.escalationTestFailures !== "number" || !Number.isFinite(args.escalationTestFailures) || args.escalationTestFailures < 1)) {
+        throw SwarmActionError.badRequest("escalationTestFailures 必须为 >= 1 的整数");
+      }
+      const autoDispatch = deps.autoDispatch.updateRuntimeConfig({
+        mode: modeArg,
+        ...typeof args.threshold === "number" ? { threshold: args.threshold } : {},
+        ...typeof args.escalationEnabled === "boolean" ? { escalationEnabled: args.escalationEnabled } : {},
+        ...typeof args.escalationContextTokens === "number" ? { escalationContextTokens: args.escalationContextTokens } : {},
+        ...typeof args.escalationTestFailures === "number" ? { escalationTestFailures: args.escalationTestFailures } : {}
+      });
+      let persisted = false;
+      let warning;
+      if (args.persist !== false) {
+        const editor = deps.ctx.get("configEditor");
+        if (editor !== void 0) {
+          try {
+            const entry = editor.entries().find(
+              (e) => e.options.id === "dsh-swarm" || e.options.name === "dsh-swarm"
+            );
+            if (entry !== void 0) {
+              await editor.edit(entry, (current) => ({
+                ...current,
+                autoDispatchMode: autoDispatch.mode,
+                autoDispatchThreshold: autoDispatch.threshold,
+                autoEscalationEnabled: autoDispatch.escalationEnabled,
+                autoEscalationContextTokens: autoDispatch.escalationContextTokens,
+                autoEscalationTestFailures: autoDispatch.escalationTestFailures
+              }));
+              persisted = true;
+            } else {
+              warning = "未在当前 profile 中找到 dsh-swarm 配置项，已仅在运行时生效。";
+            }
+          } catch (err) {
+            warning = `配置持久化失败（已在运行时生效）：${err instanceof Error ? err.message : String(err)}`;
+          }
+        } else {
+          warning = "当前环境未挂载 configEditor，已仅在运行时生效。";
+        }
+      }
+      const reply = {
+        ok: true,
+        autoDispatch,
+        persisted,
+        ...warning !== void 0 ? { warning } : {}
       };
       return reply;
     }
@@ -17147,8 +18002,8 @@ function registerSwarmHttpRoutes(ctx, deps) {
 // src/adapter/lifecycle-hooks.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync17 } from "node:fs";
-import { join as join19, resolve as resolve14 } from "node:path";
-import { brandString as brandString9 } from "@deepseek-ai/dsh-brand";
+import { join as join20, resolve as resolve14 } from "node:path";
+import { brandString as brandString10 } from "@deepseek-ai/dsh-brand";
 
 // src/adapter/tool-adapter.ts
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -17849,7 +18704,7 @@ function installLifecycleHooks(deps) {
     });
     sessions.registerRoot(rootAgent);
     attachCoordinatorScope(rootAgent, mode);
-    if (existsSync17(join19(rootCwd, ".git")) || existsSync17(join19(rootCwd, ".dsh-swarm"))) {
+    if (existsSync17(join20(rootCwd, ".git")) || existsSync17(join20(rootCwd, ".dsh-swarm"))) {
       queueMicrotask(() => {
         void trackBgOp(worktrees.pruneOrphanedTrees(rootCwd, collectActiveWorktreePaths(rootCwd)).catch(() => {
         }));
@@ -18029,7 +18884,7 @@ function installLifecycleHooks(deps) {
   }, { phase: "telemetry", scope: kctx.scope, label: "adapter:agent-disposed" });
   kctx.events.on("handoff:status", async (ev) => {
     if (ev.status !== "done") return;
-    const rootAgent = ctx.agents.get(brandString9(ev.sessionId));
+    const rootAgent = ctx.agents.get(brandString10(ev.sessionId));
     if (rootAgent === void 0) return;
     detachCoordinatorScope(rootAgent.id);
     const rootCwd = rootAgent.session.header.cwd ?? process.cwd();
@@ -18047,7 +18902,7 @@ function installLifecycleHooks(deps) {
   };
   kctx.events.on("human:awaiting", (ev) => {
     if (syncingAwaiting.has(ev.sessionId)) return;
-    const sid = brandString9(ev.sessionId);
+    const sid = brandString10(ev.sessionId);
     const session = ctx.agents.get(sid)?.session ?? ctx.sessions.get(sid);
     if (session === void 0 || !store.isReady()) return;
     queueMicrotask(() => {
@@ -18206,7 +19061,12 @@ var Config = z5.object({
   wslDistro: z5.string().default(DEFAULT_SWARM_CONFIG.wslDistro).volatile(),
   pwsh7Path: z5.string().volatile(),
   requirePwsh7: z5.boolean().default(DEFAULT_SWARM_CONFIG.requirePwsh7).volatile(),
-  minFreeMemMb: z5.number().step(1).min(128).default(DEFAULT_SWARM_CONFIG.minFreeMemMb).volatile()
+  minFreeMemMb: z5.number().step(1).min(128).default(DEFAULT_SWARM_CONFIG.minFreeMemMb).volatile(),
+  autoDispatchMode: z5.union(["off", "suggest", "auto"]).default(DEFAULT_SWARM_CONFIG.autoDispatchMode).volatile(),
+  autoDispatchThreshold: z5.number().step(1).min(0).max(100).default(DEFAULT_SWARM_CONFIG.autoDispatchThreshold).volatile(),
+  autoEscalationEnabled: z5.boolean().default(DEFAULT_SWARM_CONFIG.autoEscalationEnabled).volatile(),
+  autoEscalationContextTokens: z5.number().step(1).min(0).default(DEFAULT_SWARM_CONFIG.autoEscalationContextTokens).volatile(),
+  autoEscalationTestFailures: z5.number().step(1).min(1).default(DEFAULT_SWARM_CONFIG.autoEscalationTestFailures).volatile()
 });
 function readStr(val) {
   const v = readVolatile(val);
@@ -18244,6 +19104,19 @@ function createConfigReader(rawConfig = {}) {
     const defaultAgentEnv = envRaw === "auto" || envRaw === "wsl" || envRaw === "host" ? envRaw : DEFAULT_SWARM_CONFIG.defaultAgentEnv;
     const wslDistro = readStr(cfgObj.wslDistro) ?? DEFAULT_SWARM_CONFIG.wslDistro;
     const pwsh7Path = readStr(cfgObj.pwsh7Path);
+    const autoDispatchModeRaw = readVolatile(cfgObj.autoDispatchMode);
+    const autoDispatchMode = autoDispatchModeRaw === "off" || autoDispatchModeRaw === "suggest" || autoDispatchModeRaw === "auto" ? autoDispatchModeRaw : DEFAULT_SWARM_CONFIG.autoDispatchMode;
+    const autoDispatchThreshold = Math.min(
+      100,
+      Math.trunc(readNum2(cfgObj.autoDispatchThreshold, DEFAULT_SWARM_CONFIG.autoDispatchThreshold, 0))
+    );
+    const autoEscalationEnabled = readBool(cfgObj.autoEscalationEnabled, DEFAULT_SWARM_CONFIG.autoEscalationEnabled);
+    const autoEscalationContextTokens = Math.trunc(
+      readNum2(cfgObj.autoEscalationContextTokens, DEFAULT_SWARM_CONFIG.autoEscalationContextTokens, 0)
+    );
+    const autoEscalationTestFailures = Math.trunc(
+      readNum2(cfgObj.autoEscalationTestFailures, DEFAULT_SWARM_CONFIG.autoEscalationTestFailures, 1)
+    );
     return {
       ...DEFAULT_SWARM_CONFIG,
       ...workerModel !== void 0 ? { workerModel } : {},
@@ -18283,7 +19156,12 @@ function createConfigReader(rawConfig = {}) {
       wslDistro,
       ...pwsh7Path !== void 0 ? { pwsh7Path } : {},
       requirePwsh7: readBool(cfgObj.requirePwsh7, DEFAULT_SWARM_CONFIG.requirePwsh7),
-      minFreeMemMb: Math.trunc(readNum2(cfgObj.minFreeMemMb, DEFAULT_SWARM_CONFIG.minFreeMemMb, 128))
+      minFreeMemMb: Math.trunc(readNum2(cfgObj.minFreeMemMb, DEFAULT_SWARM_CONFIG.minFreeMemMb, 128)),
+      autoDispatchMode,
+      autoDispatchThreshold,
+      autoEscalationEnabled,
+      autoEscalationContextTokens,
+      autoEscalationTestFailures
     };
   };
 }
@@ -18303,9 +19181,10 @@ function createApiAdaptersModule(options = {}) {
       "runners",
       "telemetry-sse",
       "human-loop",
+      "auto-dispatch",
       "orchestrator"
     ],
-    description: "Unified 27-RPC ActionRegistry actions, slash commands, HTTP/SSE/artifact adapter, and lifecycle hooks",
+    description: "Unified 29-RPC ActionRegistry actions, slash commands, HTTP/SSE/artifact adapter, and lifecycle hooks",
     setup(kctx) {
       const ctx = kctx.ctx;
       const getConfig = () => kctx.getConfig();
@@ -18320,6 +19199,7 @@ function createApiAdaptersModule(options = {}) {
       const shellSvc = kctx.require(PROC_SHELL_TOKEN);
       const wslSvc = kctx.require(PROC_WSL_TOKEN);
       const humanLoop = kctx.require(HUMAN_LOOP_TOKEN);
+      const autoDispatch = kctx.require(AUTO_DISPATCH_TOKEN);
       const sessions = kctx.require(ORCHESTRATOR_TOKEN);
       board.attachTelemetry(telemetry);
       board.bindUnlandedTreeChecker(async (rAgent, st) => {
@@ -18336,7 +19216,7 @@ function createApiAdaptersModule(options = {}) {
       const envProbes = new EnvironmentProbeCache(getConfig, shellSvc, wslSvc);
       envProbes.warmUp();
       const resolveSession = (sessionIdStr) => {
-        const sid = brandString10(sessionIdStr);
+        const sid = brandString11(sessionIdStr);
         const liveAgent = ctx.agents.get(sid);
         const session = liveAgent?.session ?? ctx.sessions.get(sid);
         return { sid, liveAgent, session };
@@ -18375,6 +19255,37 @@ function createApiAdaptersModule(options = {}) {
         sessions,
         envProbes
       });
+      autoDispatch.bindStarter(async (rootAgent, objective, decision) => {
+        const existing = store.getState(rootAgent.session);
+        if (existing !== null && (existing.status === "active" || existing.status === "paused")) return;
+        const cmdMatch = /^\/(?:handoff|swarm)\s+(.+)$/is.exec(objective.trim());
+        const parsedCmd = cmdMatch !== null ? parseHandoffInput(cmdMatch[1]) : null;
+        const cleanObjective = parsedCmd?.argument || objective;
+        const effectiveMode = parsedCmd !== null && parsedCmd.mode !== "swarm" ? parsedCmd.mode : decision.recommendedMode;
+        await lifecycle.prepareWslProbe(rootAgent);
+        const { handoffId, kickoffPrompt } = lifecycle.startNewHandoff(
+          rootAgent,
+          cleanObjective,
+          effectiveMode,
+          parsedCmd !== null ? {
+            ...parsedCmd.preset !== void 0 ? { preset: parsedCmd.preset } : {},
+            ...parsedCmd.agent !== void 0 ? { agent: parsedCmd.agent } : {}
+          } : void 0
+        );
+        const dispatchMsg = createSwarmDispatchMessage({
+          handoffId,
+          reason: "brief",
+          text: kickoffPrompt
+        });
+        queueMicrotask(() => {
+          try {
+            if (rootAgent.status === "running") rootAgent.steer(dispatchMsg);
+            else rootAgent.followup(dispatchMsg);
+          } catch {
+            rootAgent.followup(dispatchMsg);
+          }
+        });
+      });
       options.bindWorkerHooks?.(lifecycle.workerHooks);
       kctx.provide(API_ADAPTERS_TOKEN, lifecycle.workerHooks);
       const actionDeps = {
@@ -18389,6 +19300,7 @@ function createApiAdaptersModule(options = {}) {
         telemetry,
         loadMonitor,
         humanLoop,
+        autoDispatch,
         envProbes,
         lifecycle,
         resolveSession,
@@ -18402,6 +19314,11 @@ function createApiAdaptersModule(options = {}) {
         router,
         startNewHandoff: lifecycle.startNewHandoff,
         prepareWslProbe: lifecycle.prepareWslProbe,
+        evaluateAutoDispatch: (req) => ({
+          mode: req.modeOverride ?? autoDispatch.getEffectiveConfig().mode,
+          decision: autoDispatch.evaluate({ ...req, source: "handoff" })
+        }),
+        suppressNextChatCheck: (sid) => autoDispatch.suppressNextChatCheck(sid),
         pauseHandoff: lifecycle.pauseHandoff,
         resumeHandoff: lifecycle.resumeHandoff,
         cancelHandoff: lifecycle.cancelHandoff,
@@ -18415,6 +19332,7 @@ function createApiAdaptersModule(options = {}) {
         withPersistedMetricsFallback
       });
       kctx.onDispose(async () => {
+        autoDispatch.bindStarter(null);
         disposeHttp();
         disposeRpc();
         disposeCommands();
@@ -18456,7 +19374,7 @@ async function apply(ctx, rawConfig = {}) {
     onBudgetAlert: (root, kind, pct) => liveWorkerHooks?.onBudgetAlert?.(root, kind, pct),
     onExternalTurnComplete: (root, member, res) => liveWorkerHooks?.onExternalTurnComplete?.(root, member, res)
   };
-  kernel.use(createProcModule({ getActiveWorkers: () => resolveActiveWorkers() })).use(createPromptModule()).use(createStoreBoardModule()).use(createRouterModule()).use(createWorkspaceModule()).use(createRunnersModule()).use(createTelemetrySseModule()).use(createShadowVerifyModule()).use(createHumanLoopModule()).use(createOrchestratorModule({ hooks: workerHooksBridge })).use(createApiAdaptersModule({ bindWorkerHooks: (h) => {
+  kernel.use(createProcModule({ getActiveWorkers: () => resolveActiveWorkers() })).use(createPromptModule()).use(createStoreBoardModule()).use(createRouterModule()).use(createWorkspaceModule()).use(createRunnersModule()).use(createTelemetrySseModule()).use(createShadowVerifyModule()).use(createHumanLoopModule()).use(createAutoDispatchModule()).use(createOrchestratorModule({ hooks: workerHooksBridge })).use(createApiAdaptersModule({ bindWorkerHooks: (h) => {
     liveWorkerHooks = h;
   } }));
   await kernel.boot();
@@ -18469,6 +19387,9 @@ async function apply(ctx, rawConfig = {}) {
 export {
   ARTIFACT_ROUTE,
   AUTO_BOOST_FAILURE_THRESHOLD,
+  AUTO_DISPATCH_TOKEN,
+  AutoDispatchService,
+  AutoEscalationMonitor,
   BOARD_RECORD_TYPE,
   BOARD_TOKEN,
   BOARD_WIRE_LIMIT,
@@ -18479,6 +19400,9 @@ export {
   COORDINATOR_RETIREMENT_NOTE,
   Config,
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_AUTO_DISPATCH_THRESHOLD,
+  DEFAULT_AUTO_ESCALATION_CONTEXT_TOKENS,
+  DEFAULT_AUTO_ESCALATION_TEST_FAILURES,
   DEFAULT_BUDGET_WARN_RATIO,
   DEFAULT_CHANNEL,
   DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
@@ -18550,6 +19474,12 @@ export {
   approvalDecisionSchema,
   attachStreamProbe,
   authorRoleSchema,
+  autoDispatchConfigSummarySchema,
+  autoDispatchDecisionSchema,
+  autoDispatchModeSchema,
+  autoDispatchVerdictSchema,
+  autoEscalationSignalSchema,
+  autoEscalationTriggerSchema,
   awaitingHumanKindSchema,
   awaitingHumanSchema,
   awaitingKey,
@@ -18575,6 +19505,8 @@ export {
   compileArchitectureLessonsSection,
   computeCpuPercent,
   computeSwarmSummaryView,
+  countRepoFilesCached,
+  createAutoDispatchModule,
   createHumanLoopModule,
   createPromptModule,
   createPromptService,
@@ -18587,6 +19519,7 @@ export {
   defaultAgentEnvSchema,
   detectShadowVerifyCommand,
   evaluateSessionWatchdog,
+  evaluateTaskForSwarm,
   execDualEngineCommand,
   exportWslExt4ChangesToStaging,
   externalAgentKindSchema,

@@ -390,8 +390,7 @@ function makeConnectedSwarmDock(helpers: SwarmSurfacesHelpers) {
     const customSummary = helpers.useSwarmSummary ? helpers.useSwarmSummary(sessionId) : undefined
     const resolvedState = useResolvedProjection<SwarmStateView>(helpers, sessionId, customState, PROJECTION_KEY)
     const resolvedSummary = useResolvedProjection<SwarmSummaryView>(helpers, sessionId, customSummary, SUMMARY_PROJECTION_KEY)
-    const effectiveStatus = resolvedState?.status ?? resolvedSummary?.status
-    const telemetryEnabled = Boolean(sessionId) && (effectiveStatus === 'active' || effectiveStatus === 'paused')
+    const telemetryEnabled = Boolean(sessionId)
     const customTelemetry = helpers.useLiveTelemetry ? helpers.useLiveTelemetry(sessionId, telemetryEnabled) : undefined
     if (!sessionId) return null
     return (
@@ -814,6 +813,25 @@ export function projectSwarmSummaryActivityItems(
   return EMPTY_ACTIVITIES
 }
 
+function pendingQuestionActivityItem(
+  pq: PendingQuestionState,
+  onClick: () => void,
+): SwarmActivityItem {
+  return {
+    id: `question:${pq.id}`,
+    status: 'attention',
+    text: `待拍板：${pq.prompt}`,
+    time: validTimestamp(pq.createdAt),
+    action: { kind: 'goto', onClick },
+    details: {
+      title: pq.title || '需要您拍板（Choice Cards）',
+      statusText: '等待您确认',
+      description: [pq.prompt],
+    },
+    weight: 11,
+  }
+}
+
 /**
  * Project a session's `SwarmStateView` (and optional `SwarmSummaryView` override for `awaitingHuman`)
  * into native DSH `SessionPanelActivityItem` entries.
@@ -825,27 +843,27 @@ export function projectSwarmActivityItems(
   summary?: SwarmSummaryView | null,
   pendingQuestion?: PendingQuestionState | null,
 ): readonly SwarmActivityItem[] {
-  if (!state) return summary ? projectSwarmSummaryActivityItems(summary, onClick) : EMPTY_ACTIVITIES
-  if (state.status === 'idle') return EMPTY_ACTIVITIES
+  if (!state) {
+    const items: SwarmActivityItem[] = []
+    if (pendingQuestion) items.push(pendingQuestionActivityItem(pendingQuestion, onClick))
+    if (summary) {
+      for (const item of projectSwarmSummaryActivityItems(summary, onClick)) {
+        if (pendingQuestion && item.id.startsWith('attention:question:')) continue
+        items.push(item)
+      }
+    }
+    return items.length > 0 ? items : EMPTY_ACTIVITIES
+  }
+  if (state.status === 'idle') {
+    return pendingQuestion ? [pendingQuestionActivityItem(pendingQuestion, onClick)] : EMPTY_ACTIVITIES
+  }
   const items: SwarmActivityItem[] = []
   const stats = computeStats(state)
   const taskSuffix = stats.totalCount > 0 ? `任务 ${stats.doneCount}/${stats.totalCount}` : `${stats.activeMembers} 名成员`
   const awaitingHuman = summary?.awaitingHuman ?? state.awaitingHuman ?? null
 
   if (pendingQuestion && (state.status === 'active' || state.status === 'paused')) {
-    items.push({
-      id: `question:${pendingQuestion.id}`,
-      status: 'attention',
-      text: `待拍板：${pendingQuestion.prompt}`,
-      time: validTimestamp(pendingQuestion.createdAt),
-      action: { kind: 'goto', onClick },
-      details: {
-        title: pendingQuestion.title || '需要您拍板（Choice Cards）',
-        statusText: '等待您确认',
-        description: [pendingQuestion.prompt],
-      },
-      weight: 11,
-    })
+    items.push(pendingQuestionActivityItem(pendingQuestion, onClick))
   } else if (awaitingHuman && (state.status === 'active' || state.status === 'paused')) {
     items.push(awaitingHumanActivityItem(awaitingHuman, onClick))
   }
@@ -944,6 +962,7 @@ export function SwarmDock({
   const [busy, setBusy] = useState(false)
   const [approvalBusy, setApprovalBusy] = useState(false)
   const [questionBusy, setQuestionBusy] = useState(false)
+  const [resolvedQuestionId, setResolvedQuestionId] = useState('')
   const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([])
   const [steerOpen, setSteerOpen] = useState(false)
   const [steerTarget, setSteerTarget] = useState('')
@@ -958,9 +977,15 @@ export function SwarmDock({
   const steerPopoverId = useId()
 
   const awaitingHuman: AwaitingHumanState | null = telemetry?.awaitingHuman ?? summary?.awaitingHuman ?? state?.awaitingHuman ?? null
-  const pendingQuestion: PendingQuestionState | null = telemetry?.pendingQuestion ?? null
+  const rawPendingQuestion: PendingQuestionState | null = telemetry?.pendingQuestion ?? null
+  const pendingQuestion: PendingQuestionState | null = rawPendingQuestion && rawPendingQuestion.id !== resolvedQuestionId
+    ? rawPendingQuestion
+    : null
   const hasChoiceCards = Boolean(pendingQuestion && pendingQuestion.options.length > 0)
-  const isApprovalPending = awaitingHuman?.kind === 'approval'
+  const isSwarmLive = Boolean(state && (state.status === 'active' || state.status === 'paused'))
+  const isSwarmFinished = state?.status === 'done' || state?.status === 'cancelled'
+  const hasPendingAttention = Boolean(pendingQuestion) || (!isSwarmFinished && Boolean(awaitingHuman))
+  const isApprovalPending = !isSwarmFinished && awaitingHuman?.kind === 'approval'
 
   // Deterministic SSR initial timestamp; live client tick ONLY when approval countdown or ticker is active.
   const deterministicRefTs = telemetry?.ts ?? summary?.updatedAt ?? state?.updatedAt ?? 0
@@ -976,7 +1001,7 @@ export function SwarmDock({
   }, [])
 
   const handoffId = state?.handoffId ?? ''
-  const pendingQuestionId = pendingQuestion?.id ?? ''
+  const pendingQuestionId = rawPendingQuestion?.id ?? ''
   useEffect(() => {
     setErrorText('')
     setSteerOpen(false)
@@ -987,6 +1012,7 @@ export function SwarmDock({
   useEffect(() => {
     setSelectedOptionIds([])
     setQuestionBusy(false)
+    setResolvedQuestionId('')
   }, [sessionId, pendingQuestionId])
 
   const hasLiveWorkerActivity = Boolean(
@@ -1009,25 +1035,25 @@ export function SwarmDock({
     }
   }, [steerOpen])
 
-  if (!state || (state.status !== 'active' && state.status !== 'paused')) {
+  if (!isSwarmLive && !hasPendingAttention) {
     return null
   }
 
   const rpc = request ?? bridges?.request
-  const stats = computeStats(state)
-  const isPaused = state.status === 'paused'
+  const stats = state ? computeStats(state) : null
+  const isPaused = state?.status === 'paused'
   const phaseLabel = isPaused ? '已暂停' : '执行中'
-  const titleText = state.title || state.objective || '蜂群协作'
-  const dotClass = (awaitingHuman || hasChoiceCards)
+  const titleText = state?.title || state?.objective || '蜂群协作'
+  const dotClass = (awaitingHuman || hasChoiceCards || Boolean(pendingQuestion))
     ? 'sw-dock-dot sw-dock-dot-attention'
     : isPaused
       ? 'sw-dock-dot sw-dock-dot-paused'
       : 'sw-dock-dot sw-dock-dot-active'
-  const dockBeeState: PixelBeeState = (awaitingHuman || hasChoiceCards)
+  const dockBeeState: PixelBeeState = (awaitingHuman || hasChoiceCards || Boolean(pendingQuestion))
     ? 'blocked'
     : isPaused
       ? 'paused'
-      : stats.workingCount > 0
+      : (stats?.workingCount ?? 0) > 0
         ? 'working'
         : 'waiting'
 
@@ -1039,7 +1065,7 @@ export function SwarmDock({
     : 0
   const approvalRemainingSec = resolveApprovalRemainingSeconds(awaitingHuman, nowMs > 0 ? nowMs : deterministicRefTs)
 
-  const steerableMembers = state.members.filter((m) => m.state !== 'killed')
+  const steerableMembers = state ? state.members.filter((m) => m.state !== 'killed') : []
   const defaultSteerMember =
     steerableMembers.find((m) => m.state === 'working' && m.role !== 'coordinator')?.name
     ?? steerableMembers.find((m) => m.role !== 'coordinator')?.name
@@ -1107,16 +1133,21 @@ export function SwarmDock({
     abortRef.current = ac
     setQuestionBusy(true)
     setErrorText('')
+    const targetQuestionId = pendingQuestion.id
     void rpc(
       'answerQuestion',
       {
         sessionId,
-        questionId: pendingQuestion.id,
+        questionId: targetQuestionId,
         answer: opt.value ?? opt.label,
         selectedOptionIds: [opt.id],
       },
       ac.signal,
     )
+      .then((res) => {
+        if (!mountedRef.current || ac.signal.aborted) return
+        if (res?.ok && res?.resolved) setResolvedQuestionId(targetQuestionId)
+      })
       .catch((err: unknown) => {
         if (!mountedRef.current || ac.signal.aborted) return
         setErrorText(err instanceof Error && err.message ? err.message : '提交选择失败，请重试')
@@ -1136,16 +1167,21 @@ export function SwarmDock({
     abortRef.current = ac
     setQuestionBusy(true)
     setErrorText('')
+    const targetQuestionId = pendingQuestion.id
     void rpc(
       'answerQuestion',
       {
         sessionId,
-        questionId: pendingQuestion.id,
+        questionId: targetQuestionId,
         answer: answerText,
         selectedOptionIds,
       },
       ac.signal,
     )
+      .then((res) => {
+        if (!mountedRef.current || ac.signal.aborted) return
+        if (res?.ok && res?.resolved) setResolvedQuestionId(targetQuestionId)
+      })
       .catch((err: unknown) => {
         if (!mountedRef.current || ac.signal.aborted) return
         setErrorText(err instanceof Error && err.message ? err.message : '提交选择失败，请重试')
@@ -1200,7 +1236,7 @@ export function SwarmDock({
   }
 
   return (
-    <div className="sw-scope sw-dock sw-dock-wrap" data-swarm-dock="" data-status={state.status}>
+    <div className="sw-scope sw-dock sw-dock-wrap" data-swarm-dock="" data-status={state?.status ?? 'idle'}>
       {/* Orange human-in-the-loop banners (grill-me question or 60s countdown approval) */}
       {awaitingHuman?.kind === 'approval' && (
         <div
@@ -1253,7 +1289,7 @@ export function SwarmDock({
               <span className="sw-runtime-chip">
                 @{pendingQuestion.member}
                 {(() => {
-                  const m = state.members.find((x) => x.name === pendingQuestion.member)
+                  const m = state?.members.find((x) => x.name === pendingQuestion.member)
                   const chip = m ? formatRuntimeChip(m.agentRuntime, m.agentEnv) : null
                   return chip ? ` · ${chip.label}` : ''
                 })()}
@@ -1302,7 +1338,27 @@ export function SwarmDock({
         </div>
       )}
 
-      {!hasChoiceCards && awaitingHuman?.kind === 'question' && (
+      {!hasChoiceCards && pendingQuestion && (
+        <button
+          type="button"
+          className="sw-dock-attention sw-dock-attention-question"
+          aria-label={pendingQuestion.title || '需要你拍板，点击定位到主对话提问'}
+          onClick={() => focusMainComposerDom(sessionId, focusComposer ?? bridges?.focusComposer)}
+        >
+          <span className="sw-dot sw-dot-attention" aria-hidden="true" />
+          <span className="sw-dock-attention-body">
+            <span className="sw-dock-attention-tag">{pendingQuestion.title || '需要你拍板'}</span>
+            <span className="sw-dock-attention-text" title={pendingQuestion.prompt}>
+              {pendingQuestion.prompt}
+            </span>
+          </span>
+          <span className="sw-dock-btn sw-dock-btn-attention" aria-hidden="true">
+            定位到提问
+          </span>
+        </button>
+      )}
+
+      {!pendingQuestion && awaitingHuman?.kind === 'question' && (
         <button
           type="button"
           className="sw-dock-attention sw-dock-attention-question"
@@ -1322,7 +1378,8 @@ export function SwarmDock({
         </button>
       )}
 
-      {/* Main compact glass capsule */}
+      {/* Main compact glass capsule (rendered only for active/paused handoffs) */}
+      {isSwarmLive && state && stats && (
       <div className="sw-dock-capsule" role="status" aria-live="polite">
         {stats.totalCount > 0 && (
           <div className="sw-dock-progress" aria-hidden="true">
@@ -1423,9 +1480,10 @@ export function SwarmDock({
           </button>
         </div>
       </div>
+      )}
 
       {/* Inline Steer popover */}
-      {steerOpen && rpc && steerableMembers.length > 0 && (
+      {isSwarmLive && steerOpen && rpc && steerableMembers.length > 0 && (
         <div
           id={steerPopoverId}
           className="sw-dock-steer-popover"

@@ -10,6 +10,7 @@ Invoke **`/handoff <objective>`** (or its full-parity alias **`/swarm <objective
 - **`boost`** — True 3-tier model routing (`workerModel` / default / `boostModel` + `SwarmRouter` 3-state circuit breaker, 4 presets, `modelAllowlist`, sticky failover & opt-in read-only CC Switch SQLite import) with diff-only adversarial critique loops
 - **`teamwork`** — Structured incremental task lists (`plan` / `ownedPaths` / `blockedBy` / `acceptance`), heterogeneous runners (`agent`: `dsh`, `claude`, `codex`, `wsl:*`), automatic DAG advancement, and Verified Shadow Integration Queue before touching `rootCwd`
 - **`grill-me` (lightweight gate)** — On ambiguous interactive goals, checks project memory and codebase first and asks at most 3 crisp multiple-choice questions via native `ask_user_question` (auto-skipped on `--fast` or headless)
+- **`auto-dispatch` (zero-token pre-turn triage, `suggest` default)** — Local `< 5ms` scorer (`0.03–0.06ms`, `0` LLM tokens) pops a non-blocking 1-click Choice Card in ordinary non-swarm chats (`一键启动 Swarm` / `继续单代理` / `本次会话不再提示`), downgrades small tasks in `auto` mode (`/swarm auto <task>`), supports `/handoff --force`, and triggers dynamic solo-session escalation (`>= 60k` ctx or `>= 2` repeated test failures)
 
 ---
 
@@ -128,7 +129,7 @@ bash scripts/dev-web-wsl.sh --skip-build --no-open
    - Windows sandbox: `$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
    - WSL2 sandbox: `bash scripts/dsh-wsl.sh web --dump-config`
 2. If installed from a cloned repo, verify prebuilt bundles exist: `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}`.
-3. *(Optional, only after `npm install --legacy-peer-deps` in `packages/dsh-swarm` on native OS filesystem)* Run `npx vitest run test/unit.test.ts` (expect `49/49` passed, including the 4 Phase E microkernel gates and v5 WSL2/batch-land tests).
+3. *(Optional, only after `npm install --legacy-peer-deps` in `packages/dsh-swarm` on native OS filesystem)* Run `npx vitest run test/unit.test.ts` (expect `52/52` passed, including the 4 Phase E microkernel gates, v5 WSL2/batch-land tests, and `auto-dispatch` tests).
 4. Confirm zero lingering background `dsh`/`node`/`pwsh` server processes remain from verification (use `--no-open` and stop any smoke server cleanly after probing).
 
 #### Step 5: Hard Pitfalls for AI Agents
@@ -216,7 +217,7 @@ Open any session in the browser and type `/handoff <your objective>` (or click t
 
 ### 3. WSL2 (`Ubuntu-24.04`) Isolated Runtime (Verified)
 
-The isolated WSL2 runtime (`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`) is **verified live** with Node.js `v24.24.0`, `pnpm@12.30.1`, and `@deepseek-ai/dsh@0.3.0-rc.4` (v5 default-WSL2 `9/9` Vitest suites, `142/142` tests PASS on native ext4 in `30.18s`; `defaultAgentEnv: 'auto'` routes built-in `dsh` workers to `wsl:dsh` over the zero-secret stdio-tunneled `wsl-llm-bridge`, with atomic `swarm({ action: 'land', name: 'all' })` batch shadow verification; see [`env/wsl/README.md`](env/wsl/README.md), [`docs/env-verification-report.md`](docs/env-verification-report.md) §6.5, and [`docs/dsh-swarm-architecture.md`](docs/dsh-swarm-architecture.md) §0):
+The isolated WSL2 runtime (`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`) is **verified live** with Node.js `v24.24.0`, `pnpm@12.30.1`, and `@deepseek-ai/dsh@0.3.0-rc.4` (dual-platform `9/9` Vitest suites, **`148/148` tests PASS** — WSL2 ext4 `29.58s`, Windows `147.39s`; `defaultAgentEnv: 'auto'` routes built-in `dsh` workers to `wsl:dsh` over the zero-secret stdio-tunneled `wsl-llm-bridge`, with atomic `swarm({ action: 'land', name: 'all' })` batch shadow verification & pluggable `auto-dispatch` Choice Card; see [`env/wsl/README.md`](env/wsl/README.md), [`docs/env-verification-report.md`](docs/env-verification-report.md) §6.5–§6.6, and [`docs/dsh-swarm-architecture.md`](docs/dsh-swarm-architecture.md) §0):
 
 ```powershell
 # 1. Verify WSL2 readiness and bootstrap native ext4 runtime (Node v24.24.0 + dsh 0.3.0-rc.4)
@@ -280,7 +281,7 @@ Honest head-to-head results on hidden-test blind grading (`defaultAgentEnv: 'aut
 
 | Path | Purpose |
 |---|---|
-| [`packages/dsh-swarm/`](packages/dsh-swarm/README.md) | `dsh-swarm` modular microkernel plugin (`SwarmKernel`, `DshHookGateway`, `ActionRegistry`, `11`-module DAG, `14` thin facades, Host ESM + Browser `client.js` + tests) |
+| [`packages/dsh-swarm/`](packages/dsh-swarm/README.md) | `dsh-swarm` modular microkernel plugin (`SwarmKernel`, `DshHookGateway`, `ActionRegistry`, `12`-module DAG incl. `auto-dispatch`, `14` thin facades, Host ESM + Browser `client.js` + `148` tests) |
 | [`scripts/dev-web-win.ps1`](scripts/dev-web-win.ps1) / [`scripts/dev-web-wsl.sh`](scripts/dev-web-wsl.sh) | One-click Windows & WSL2 isolated Web UI builders and launchers |
 | [`scripts/install-dsh-swarm-win.ps1`](scripts/install-dsh-swarm-win.ps1) | Opt-in Windows installer (`sandbox` default, explicit `global`) |
 | [`scripts/install-dsh-swarm-wsl.sh`](scripts/install-dsh-swarm-wsl.sh) | Mirror WSL / Linux opt-in installer (strict LF) |
