@@ -2,7 +2,7 @@
 
 - **项目：** `Lingshu-swarm`（面向 `@deepseek-ai/dsh` 的 `dsh-swarm` `/handoff` 内核）
 - **工作区：** `f:\Code\Ai产物\Lingshu-swarm`
-- **验证日期（UTC）：** `2026-12-19`（Windows 阶段 1）· `2026-12-20`（WSL2 实时验证）· `2026-12-21`（Phase D `129/129`）· `2026-12-22`（Phase E 微内核 `133/133` 双端门禁）
+- **验证日期（UTC）：** `2026-12-19`（Windows 阶段 1）· `2026-12-20`（WSL2 实时验证）· `2026-12-21`（Phase D `129/129`）· `2026-12-22`（Phase E `133/133` + v5 `muyusvip` 真机 A/B 与 `142/142`）
 - **阶段 1 门禁总评：** **PASS**（Windows 实时验证 `100%` 通过 + WSL2 `Ubuntu-24.04` 实时验证 `100%` 通过 + SDK 源码审计 `100%` 通过；`0` 延后项）
 
 ---
@@ -208,3 +208,34 @@ $env:DEEPSEEK_API_KEY = "sk-poison-must-not-leak"
 - **Windows 实测（`task-498` + `task-540` + `task-557`）：** 全部 `6` 个 `scripts/*.ps1` PS 5.1 AST `0` 错误；`env\win\pwsh\pwsh.exe` `7.4.22`（`sha256=f67f49885445a14d639383704efdfa6fd1820edbc113f4024160633a87bdabaf`）；`dsh-win.ps1 --profile web --dump-config`（`LINGSHU_REQUIRE_PWSH7=1`）`exit=0`（`1,437` 行、`HAS_PWSH_SANDBOX=3`、`HAS_DSH_SWARM=1`）。首轮 9 路并发（`task-498`）出现 2 处瞬时负载抖动（`Journey 1` `26.16s > 25s` 超时；`Scenario 2` 因测试缺少 `verifierPostedDone` 守卫致 `coordMentions` 为 `2` 而非 `1`）；独立重跑（`task-540`：`prompt-eval` `11.66s`、`handoff-journeys` `29.40s` / `Journey 1` `7.18s`）及干净单轮重跑（`task-557`）均 **`9/9` 套件、`133/133` 用例全绿，耗时 `40.49s`（`exit=0`）**（含真实 Edge+Playwright `39.53s` 与 4 项 Phase E 永久架构门禁）。
 - **WSL2 ext4 实测（`task-552`，`Ubuntu-24.04` `/home/tanpowasd/.lingshu-swarm-clean/ext4-repo`）：** **`9/9` 套件、`133/133` 用例 `8.59s` 全绿（`exit=0`）**（`ui-ux` `237ms`、`unit` `716ms`、`llmnotbook-compat` `970ms`、`prompt-eval` `1,027ms`、`security-fault` `1,168ms`、`stress` `1,359ms`、`handoff-journeys` `2,083ms`、`e2e-web` `2,999ms`、`integration` `7,272ms`）。`scripts/dev-web-wsl.sh` 活体 SSE 探活：`authStatus: 303`、`getRoot: 200`、`plugins/??dsh-swarm/client.js&rev=45ca603a1129` `200`（`670,051 B`、`hasLoader: true`）、未鉴权 RPC/附件/SSE `401`、鉴权 SSE `200 text/event-stream; charset=utf-8`（`"v":1`）、`AFTER_SIGTERM_CODE=000`、`WEB_STDERR_BYTES=0`。
 - **隔离与清理：** Windows `C:\Users\TanPowasd\.dsh`（`2026-12-18T12:54:30.0659232Z`，`52` 项）与 `C:\Users\TanPowasd\.agents`（`2026-12-13T06:13:45.5401746Z`，`2` 项）未受影响；WSL `~/.dsh` 与 `~/.agents` `ABSENT`；Windows 与 WSL2 双端 `0` 残留进程。微内核架构详述见 [`docs/dsh-swarm-architecture.zh.md`](dsh-swarm-architecture.zh.md) §0。
+
+### 6.5 v5 默认 WSL2 `muyusvip / deepseek-v4.1-flash` 实机 A/B 基准（`2026-12-22`，`142/142`）
+
+- **v5 双端产物比特级一致（`WIN == WSL2 ext4`）与回归门禁：**
+  - `lib/client.js`：`673,024 B` | `sha256=e9c5b46b35b872114852a48f87e071ff1f9e0bcd110d47309de3c4610b5df404`
+  - `lib/index.js`：`754,806 B` | `sha256=4130484ffe5d2068d3d3a04d46490f278cf024062390187f6b21cc9bc96a319f`
+  - `lib/protocol.js`：`37,942 B` | `sha256=81edde499c6d3c16d8f4b6bdc09ca7e558244c0168a0692609518a0192df8261`
+  - WSL2 ext4（`--no-file-parallelism`）：**`9/9` 套件、`142/142` 用例全绿（`30.18s`）**。Windows：`test/unit.test.ts` **`49/49` PASS**（`25.95s`，`waitForInitialWslProbe` `6,423ms -> 130ms`），`test/integration.test.ts` **`13/13` PASS**。
+- **单代理 vs Swarm 并排实机成绩单**（`externalAgentsEnabled: false`、`defaultAgentEnv: 'auto'`、`540s` 上限；`DeepSeek V4 Flash` 百万 Token 单价：谷价 `$0.15 / $0.003 / $0.60` = `¥1 / ¥0.02 / ¥4`，峰价 `$0.30 / $0.006 / $1.20` = `¥2 / ¥0.04 / ¥8`，`1 USD = 7.2 CNY`；`reasoning` 已并入 `output`，`cacheWrite = 0`）：
+
+| 运行 | 分组 / 实际环境 | 隐藏盲评 | 耗时（`boot`/`total`，UI `tok/s`） | 轮次 / 请求 | `input` / `cacheRead` / `output` / `total` | KV 命中率 | 峰值 Ctx | 谷价 USD（`¥@7.2` / `¥直`） | 峰价 USD（`¥@7.2` / `¥直`） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bench1-a` | 单代理 `dsh`（`host`） | **32/32** (100%) | **70.81s** (`0` / `71.59s`) | 1 / 6 | `10,108` / `80,896` / `13,331` / **`104,335`** | 88.89% | 22,855 | `$0.00976` (`¥0.0703` / `¥0.0650`) | `$0.01951` (`¥0.1405` / `¥0.1301`) |
+| `bench1-b-v5` | Swarm（**`4/4 wsl:dsh`** + `land all` + `verifier`） | **32/32** (100%, `+746 -16`) | 540.03s (`2.21s` / `565.35s`, `213 tok/s`) | 11 / 59 | `171,854` / `1,130,752` / `64,849` / **`1,367,455`** | 86.81% | 46,322 | `$0.06808` (`¥0.4902` / `¥0.4539`) | `$0.13616` (`¥0.9803` / `¥0.9077`) |
+| `bench2-a` | 单代理 `dsh`（`host`） | **23/24** (95.8%, 漏 `B1.1`) | **156.19s** (`0` / `157.09s`) | 1 / 15 | `14,107` / `349,440` / `22,142` / **`385,689`** | 96.12% | 34,830 | `$0.01645` (`¥0.1184` / `¥0.1097`) | `$0.03290` (`¥0.2369` / `¥0.2193`) |
+| `bench2-b-v5` | Swarm（**`3/3 wsl:dsh`**，`2/4` 完成，`540s` 截断） | **10/24** (起步模板，`path-pager` 生成中) | 540.15s (`2.29s` / `562.80s`, `71 tok/s`) | 7 / 39 | `93,489` / `859,648` / `56,075` / **`1,009,212`** | 90.19% | 49,147 | `$0.05025` (`¥0.3618` / `¥0.3350`) | `$0.10049` (`¥0.7236` / `¥0.6700`) |
+
+- **汇总统计：** `v5` 双场小计 `2,376,667 tok`（`88.24%` KV），谷价 `$0.11833`（`¥0.8520` @7.2 / `¥0.7889`直），峰价 `$0.23665`（`¥1.7039` @7.2 / `¥1.5777`直）。全部 `10` 场 DSH 累计（`v1–v5` + 基线 A，不含 `bench1-b-v3` 误触的 `codex`）为 `13,331,944 tok`（`87.06%` KV），谷价 `$0.74217`（`¥5.3437` @7.2 / `¥4.9480`直），峰价 `$1.48436`（`¥10.6874` @7.2 / `¥9.8957`直）。
+- **已验证真机能力（`bench1-b-v5`）：** `7/7` 工蜂经零密钥 `wsl-llm-bridge` 自动路由至原生 WSL2 ext4；协调者真实执行 `swarm({ action: "land", name: "all" })`，绿色横幅显示 `联合影子验证通过 (wsl-bash, [lexer-worker, parser-worker, evaluator-worker, formatter-worker], 2s)`，合入 `src/{evaluator,formatter,lexer,parser}.mjs`（`+746 -16`），**`32/32` 全通**，较 `bench1-b` v1 节省 **-43.6% Token**（`2.42M -> 1.37M`）；`bench2-b-v5` 实证零消耗 `swarm_wait` 停驻（`93.2%` KV 命中）、看门狗唤醒（`唤醒 1`）以及顶栏正确排除 `working` 成员的 `待合入` 计数。
+- **诚实盈亏边界与已知局限：**
+  1. 对于单台快模型就能一次搞定的小任务（`71–156s`、`104–386k tok`、`$0.010–$0.016`），Swarm 会产生约 `6–13×` Token 开销。Swarm 的真正价值在于大型多模块物理隔离、跨模块原子联合影子验证与回滚、长上下文抗污染、崩溃恢复与异构外部 CLI 协同。
+  2. `bench1-b-v5` 在 `inherit` `verifier` 第 6–7 步触发 `540s` 上限，原因是宿主 `verifier` 调用了 `cua_run_code` 而非 `read`/`bash`/`pwsh`（非阻塞待打磨项）。
+  3. `bench2-b-v5` 中 `wallet-cache` 与 `config-stream` 已在 WSL2 ext4 完成，但 `path-pager`（输出 `16,976` tok）因供应商 `71 tok/s` 慢速生成在 `540s` 到期时仍未结束，尚未触发 `land("all")`。
+- **`v1–v5` 实锤抓出并修掉的 6 个生产 Bug：**
+  1. 单切片 `shadow-verify` 跨模块死锁 -> `verifyAndLandBatch` + `swarm({ action: 'land', name: 'all' })`。
+  2. `env-probes` 队头阻塞 -> 解耦可重试单飞 `waitForInitialWslProbe`（`6,423ms -> 130ms`，`49x`）。
+  3. `read_board` `since` / `nextSince` 游标边界与空读保护 `swarm_wait`。
+  4. 首轮协调者提示词组装前执行 `prepareWslProbe`。
+  5. `agent: 'dsh'` 绕过 `auto -> wsl:dsh`（新增显式 `host:dsh` 覆盖）。
+  6. `orchestrator/lifecycle.ts:121` 在 `externalAgentsEnabled: false` 时误拦内置 `wsl:dsh`。
+- **v5 隔离与清理：** `C:\Users\TanPowasd\.dsh`（`2026-12-18T12:54:30.0659232Z`，`52`）与 `.agents`（`2026-12-13T06:13:45.5401746Z`，`2`）未变动；WSL `wt`/`wt-repos`/`tmp` 归 `0`，`sessions`/`~/.dsh`/`~/.agents` `ABSENT`，双端 `0` 残留进程。*（注：`C:\Users\TanPowasd\.codex` 于 `14:13:06Z` 因无关宿主机后台活动变动；`v4`/`v5` 零 `codex` 调用。）*

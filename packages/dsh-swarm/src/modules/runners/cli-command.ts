@@ -93,7 +93,15 @@ export function buildCliCommand(
     case 'dsh':
       innerExecutable = 'dsh'
       innerArgs = useWsl
-        ? ['headless', ...(options.resumeId ? ['--session', options.resumeId] : []), options.prompt]
+        ? [
+          '--profile', 'headless',
+          '--json',
+          '--permission-mode', options.readOnly ? 'read-only' : 'workspace-write',
+          '--approval-policy', 'never',
+          ...(options.resumeId ? ['--session-id', options.resumeId] : []),
+          '--',
+          options.prompt,
+        ]
         : [options.prompt]
       break
   }
@@ -239,6 +247,67 @@ export function parseCliStreamEvent(kind: ExternalAgentKind, rawLine: string): P
         externalSessionId,
         error: typeof errObj?.message === 'string' ? errObj.message : String(obj.message ?? 'codex failed'),
         finished: true,
+      }
+    }
+  }
+
+  if (kind === 'dsh') {
+    if (type === 'session') return externalSessionId !== undefined ? { externalSessionId } : null
+    if (type === 'status') {
+      const phase = String(obj.phase ?? '').toLowerCase()
+      if (phase === 'step_end') {
+        const usageObj = asJsonRecord(obj.usage)
+        const inputTokens = readNum(usageObj?.inputTokens ?? usageObj?.input_tokens)
+        const outputTokens = readNum(usageObj?.outputTokens ?? usageObj?.output_tokens)
+        if (usageObj !== undefined && inputTokens !== undefined && outputTokens !== undefined) {
+          const cacheReadTokens = readNum(usageObj.cacheReadTokens ?? usageObj.cache_read_input_tokens)
+          const reasoningTokens = readNum(usageObj.reasoningTokens ?? usageObj.reasoning_tokens)
+          return {
+            externalSessionId,
+            usage: {
+              inputTokens,
+              outputTokens,
+              ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+              ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+            },
+          }
+        }
+      }
+      return externalSessionId !== undefined ? { externalSessionId } : null
+    }
+    if (type === 'thinking') {
+      return typeof obj.text === 'string' ? { externalSessionId, reasoningDelta: obj.text } : null
+    }
+    if (type === 'text') {
+      return typeof obj.text === 'string' ? { externalSessionId, textDelta: obj.text } : null
+    }
+    if (type === 'tool_call') {
+      const name = String(obj.tool ?? obj.tool_name ?? obj.name ?? 'tool')
+      const target = extractTargetFromInput(asJsonRecord(obj.input ?? obj.parameters ?? obj.arguments))
+      return { externalSessionId, toolStart: { name, targetSummary: target } }
+    }
+    if (type === 'tool_result') {
+      const ok = obj.status !== 'error' && obj.is_error !== true && obj.error === undefined
+      return { externalSessionId, toolEnd: { name: 'tool', ok } }
+    }
+    if (type === 'final') {
+      const reasonObj = asJsonRecord(obj.reason)
+      const reasonKind = String(reasonObj?.kind ?? '').toLowerCase()
+      const errObj = asJsonRecord(reasonObj?.error)
+      const isErr = reasonKind === 'error' || reasonKind === 'aborted'
+      const finalText = typeof obj.text === 'string' && obj.text.length > 0 ? obj.text : undefined
+      return {
+        externalSessionId,
+        ...(finalText !== undefined ? { finalText } : {}),
+        finished: true,
+        ...(isErr ? { error: typeof errObj?.message === 'string' ? errObj.message : `dsh headless ${reasonKind}` } : {}),
+      }
+    }
+    if (type === 'error') {
+      return {
+        externalSessionId,
+        finished: true,
+        error: typeof obj.message === 'string' ? obj.message : 'dsh headless error',
       }
     }
   }

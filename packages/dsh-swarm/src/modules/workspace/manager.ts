@@ -132,109 +132,128 @@ export class SwarmWorktreeManager {
       }
 
       if (options.agentEnv === 'wsl' && process.platform === 'win32') {
-        return this.createWslMirrorUnlocked(rootCwd, workerName, check.headSha, options)
+        const wslRes = await this.createWslMirrorUnlocked(rootCwd, workerName, check.headSha, options)
+        if (wslRes.workspaceMode === 'tree') return wslRes
+        const hostRes = await this.createLocalTreeUnlocked(rootCwd, workerName, check.headSha, options)
+        const wslReason = wslRes.fallbackReason ?? 'WSL2 ext4 worktree 创建失败'
+        return {
+          ...hostRes,
+          ...(hostRes.workspaceMode === 'tree' ? { agentEnv: 'host' as const } : {}),
+          fallbackReason: hostRes.fallbackReason
+            ? `${wslReason}；宿主隔离工作树回退亦失败：${hostRes.fallbackReason}`
+            : `${wslReason}，已自动回退至宿主机隔离工作树`,
+        }
       }
 
-      const worktreesDir = resolveWorktreesBaseDir(rootCwd)
-      const useSlotPool = (options.useSlotPool ?? this.defaultUseSlotPool) && process.platform === 'win32'
-      let slotName: string | undefined
-      let dirName = workerName
+      return this.createLocalTreeUnlocked(rootCwd, workerName, check.headSha, options)
+    })
+  }
 
-      if (useSlotPool) {
-        const allocated = allocateSlot(rootCwd, workerName, this.maxSlots)
-        if (allocated === null) {
-          return {
-            workspaceMode: 'inherit',
-            workspacePath: rootCwd,
-            fallbackReason: `Windows worktree 槽位池已满（maxSlots=${this.maxSlots}），已降级为 inherit`,
-          }
-        }
-        slotName = allocated
-        dirName = allocated
-      }
+  private async createLocalTreeUnlocked(
+    rootCwd: string,
+    workerName: string,
+    headSha: string,
+    options: CreateTreeOptions,
+  ): Promise<CreateTreeResult> {
+    const worktreesDir = resolveWorktreesBaseDir(rootCwd)
+    const useSlotPool = (options.useSlotPool ?? this.defaultUseSlotPool) && process.platform === 'win32'
+    let slotName: string | undefined
+    let dirName = workerName
 
-      const wtPath = resolve(worktreesDir, dirName)
-      if (!isInsideRoot(wtPath, worktreesDir) || cmpPath(wtPath) === cmpPath(worktreesDir)) {
-        if (slotName) releaseSlot(rootCwd, slotName, workerName)
-        throw new Error(`dsh-swarm: 工作树路径越界 "${dirName}"`)
-      }
-
-      let worktreeAdded = false
-      let reusedExistingSlot = false
-      try {
-        await ensureGitExclude(rootCwd)
-        const snap = await snapshotTrackedWorkingTree(rootCwd, check.headSha)
-        if (!snap.ok) {
-          if (slotName) releaseSlot(rootCwd, slotName, workerName)
-          return { workspaceMode: 'inherit', workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` }
-        }
-        const baseSha = snap.baseSha
-        mkdirSync(dirname(wtPath), { recursive: true })
-
-        if (slotName && lstatExists(wtPath) && existsSync(join(wtPath, '.git'))) {
-          unlinkAllWorktreeLinks(wtPath)
-          const resetRes = await runGit(wtPath, ['checkout', '--detach', '--force', baseSha])
-          const cleanRes = resetRes.code === 0 ? await runGit(wtPath, ['clean', '-fd']) : resetRes
-          if (resetRes.code === 0 && cleanRes.code === 0) {
-            worktreeAdded = true
-            reusedExistingSlot = true
-          }
-        }
-
-        if (!reusedExistingSlot) {
-          if (lstatExists(wtPath)) {
-            await this.removeTreeUnlocked(rootCwd, wtPath, workerName, { forceDeleteSlotDir: true })
-          }
-          await runGit(rootCwd, ['worktree', 'prune'])
-          const add = await runGit(rootCwd, ['worktree', 'add', '--detach', wtPath, baseSha])
-          if (add.code !== 0) {
-            if (slotName) releaseSlot(rootCwd, slotName, workerName)
-            return {
-              workspaceMode: 'inherit',
-              workspacePath: rootCwd,
-              fallbackReason: `git worktree add 失败，已降级为 inherit：${add.stderr.trim()}`,
-            }
-          }
-          worktreeAdded = true
-        }
-
-        const snapDir = baseSnapshotDir(rootCwd, workerName)
-        if (lstatExists(snapDir)) rmSync(snapDir, { recursive: true, force: true })
-
-        const copiedFiles = await copySmallUntrackedFiles(rootCwd, wtPath, (_relPosix, dstFile, hash) => {
-          try {
-            const snapFile = baseSnapshotFile(rootCwd, workerName, hash)
-            if (!existsSync(snapFile)) {
-              mkdirSync(snapDir, { recursive: true })
-              copyFileSync(dstFile, snapFile)
-            }
-          } catch {
-            // Non-fatal: 3-way check conservatively flags conflict if snapshot is missing
-          }
-        })
-
-        const links = linkCompatibleNodeModules(rootCwd, wtPath)
-        writeUntrackedManifest(rootCwd, workerName, {
-          baseSha,
-          files: copiedFiles,
-          links,
-          ...(slotName ? { slotName } : {}),
-          workspacePath: wtPath,
-        })
-
-        return { workspaceMode: 'tree', workspacePath: wtPath, baseSha, ...(slotName ? { slotName } : {}) }
-      } catch (error) {
-        if (worktreeAdded || lstatExists(wtPath)) {
-          await this.removeTreeUnlocked(rootCwd, wtPath, workerName).catch(() => {})
-        }
-        if (slotName) releaseSlot(rootCwd, slotName, workerName)
+    if (useSlotPool) {
+      const allocated = allocateSlot(rootCwd, workerName, this.maxSlots)
+      if (allocated === null) {
         return {
           workspaceMode: 'inherit',
           workspacePath: rootCwd,
-          fallbackReason: `创建 Git worktree 异常，已降级为 inherit：${error instanceof Error ? error.message : String(error)}`,
+          fallbackReason: `Windows worktree 槽位池已满（maxSlots=${this.maxSlots}），已降级为 inherit`,
         }
       }
-    })
+      slotName = allocated
+      dirName = allocated
+    }
+
+    const wtPath = resolve(worktreesDir, dirName)
+    if (!isInsideRoot(wtPath, worktreesDir) || cmpPath(wtPath) === cmpPath(worktreesDir)) {
+      if (slotName) releaseSlot(rootCwd, slotName, workerName)
+      throw new Error(`dsh-swarm: 工作树路径越界 "${dirName}"`)
+    }
+
+    let worktreeAdded = false
+    let reusedExistingSlot = false
+    try {
+      await ensureGitExclude(rootCwd)
+      const snap = await snapshotTrackedWorkingTree(rootCwd, headSha)
+      if (!snap.ok) {
+        if (slotName) releaseSlot(rootCwd, slotName, workerName)
+        return { workspaceMode: 'inherit', workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` }
+      }
+      const baseSha = snap.baseSha
+      mkdirSync(dirname(wtPath), { recursive: true })
+
+      if (slotName && lstatExists(wtPath) && existsSync(join(wtPath, '.git'))) {
+        unlinkAllWorktreeLinks(wtPath)
+        const resetRes = await runGit(wtPath, ['checkout', '--detach', '--force', baseSha])
+        const cleanRes = resetRes.code === 0 ? await runGit(wtPath, ['clean', '-fd']) : resetRes
+        if (resetRes.code === 0 && cleanRes.code === 0) {
+          worktreeAdded = true
+          reusedExistingSlot = true
+        }
+      }
+
+      if (!reusedExistingSlot) {
+        if (lstatExists(wtPath)) {
+          await this.removeTreeUnlocked(rootCwd, wtPath, workerName, { forceDeleteSlotDir: true })
+        }
+        await runGit(rootCwd, ['worktree', 'prune'])
+        const add = await runGit(rootCwd, ['worktree', 'add', '--detach', wtPath, baseSha])
+        if (add.code !== 0) {
+          if (slotName) releaseSlot(rootCwd, slotName, workerName)
+          return {
+            workspaceMode: 'inherit',
+            workspacePath: rootCwd,
+            fallbackReason: `git worktree add 失败，已降级为 inherit：${add.stderr.trim()}`,
+          }
+        }
+        worktreeAdded = true
+      }
+
+      const snapDir = baseSnapshotDir(rootCwd, workerName)
+      if (lstatExists(snapDir)) rmSync(snapDir, { recursive: true, force: true })
+
+      const copiedFiles = await copySmallUntrackedFiles(rootCwd, wtPath, (_relPosix, dstFile, hash) => {
+        try {
+          const snapFile = baseSnapshotFile(rootCwd, workerName, hash)
+          if (!existsSync(snapFile)) {
+            mkdirSync(snapDir, { recursive: true })
+            copyFileSync(dstFile, snapFile)
+          }
+        } catch {
+          // Non-fatal: 3-way check conservatively flags conflict if snapshot is missing
+        }
+      })
+
+      const links = linkCompatibleNodeModules(rootCwd, wtPath)
+      writeUntrackedManifest(rootCwd, workerName, {
+        baseSha,
+        files: copiedFiles,
+        links,
+        ...(slotName ? { slotName } : {}),
+        workspacePath: wtPath,
+      })
+
+      return { workspaceMode: 'tree', workspacePath: wtPath, baseSha, ...(slotName ? { slotName } : {}) }
+    } catch (error) {
+      if (worktreeAdded || lstatExists(wtPath)) {
+        await this.removeTreeUnlocked(rootCwd, wtPath, workerName).catch(() => {})
+      }
+      if (slotName) releaseSlot(rootCwd, slotName, workerName)
+      return {
+        workspaceMode: 'inherit',
+        workspacePath: rootCwd,
+        fallbackReason: `创建 Git worktree 异常，已降级为 inherit：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
   }
 
   private async createWslMirrorUnlocked(
@@ -247,7 +266,7 @@ export class SwarmWorktreeManager {
       await ensureGitExclude(rootCwd)
       const snap = await snapshotTrackedWorkingTree(rootCwd, headSha)
       if (!snap.ok) {
-        return { workspaceMode: 'inherit', workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` }
+        return { workspaceMode: 'inherit', workspacePath: rootCwd, fallbackReason: snap.reason }
       }
       const created = await createWslExt4Worktree({
         rootCwd,
@@ -285,7 +304,7 @@ export class SwarmWorktreeManager {
       return {
         workspaceMode: 'inherit',
         workspacePath: rootCwd,
-        fallbackReason: `创建 WSL2 ext4 worktree 失败，已降级为 inherit：${err instanceof Error ? err.message : String(err)}`,
+        fallbackReason: `创建 WSL2 ext4 worktree 失败：${err instanceof Error ? err.message : String(err)}`,
       }
     }
   }

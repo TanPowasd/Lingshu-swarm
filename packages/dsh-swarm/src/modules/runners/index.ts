@@ -29,6 +29,17 @@ export {
   snapshotDirtyFiles,
 } from './clean-tree.js'
 export { ExternalCliWorkerRunner } from './cli-runner.js'
+export {
+  buildWslBridgeProxySource,
+  convertOpenAiChatBodyToGenerateOptions,
+  createOpenAiSseState,
+  forwardHostLlmRequest,
+  runWslBridgedDshTurn,
+  streamChunkToOpenAiSseEvents,
+  toOpenAiWireUsage,
+  type OpenAiSseState,
+  type OpenAiWireUsage,
+} from './wsl-llm-bridge.js'
 export { WorkerRunnerRegistry } from './registry.js'
 export {
   killChildProcessTree as killProcessTree,

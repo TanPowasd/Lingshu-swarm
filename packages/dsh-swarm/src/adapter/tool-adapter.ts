@@ -243,32 +243,67 @@ export function registerSwarmTools(
 
       const all = await deps.store.readAllBoardPosts(rootAgent.session, state.handoffId)
       const cap = Math.max(1, Math.min(args.limit ?? 20, 100))
+      const effectiveSince = typeof args.since === 'number' && Number.isFinite(args.since)
+        ? Math.max(0, Math.trunc(args.since))
+        : null
 
       let posts = all
+      let hasMore = false
       const isTargetedSeqs = Array.isArray(args.seqs) && args.seqs.length > 0
       if (isTargetedSeqs) {
         const wanted = new Set(args.seqs!)
         posts = all.filter(p => wanted.has(p.seq))
-      } else if (args.since !== undefined) {
-        posts = all.filter(p => p.seq > args.since!).slice(0, cap)
+      } else if (effectiveSince !== null) {
+        const matching = all.filter(p => p.seq > effectiveSince)
+        hasMore = matching.length > cap
+        posts = matching.slice(0, cap)
       } else {
+        hasMore = all.length > cap
         posts = all.slice(-cap)
       }
 
-      if (exec.agent !== undefined && posts.length > 0 && !isTargetedSeqs && (args.since !== undefined || all.length <= cap)) {
-        deps.board.recordDeliveredSeq(exec.agent.id, posts[posts.length - 1].seq)
+      if (exec.agent !== undefined && !isTargetedSeqs) {
+        if (posts.length > 0) {
+          deps.board.recordDeliveredSeq(exec.agent.id, posts[posts.length - 1].seq)
+        } else if (effectiveSince !== null && effectiveSince > 0) {
+          const prevCursor = typeof deps.board.getDeliveredCursor === 'function'
+            ? deps.board.getDeliveredCursor(exec.agent.id)
+            : 0
+          const targetSeq = Math.min(effectiveSince, state.boardHeadSeq)
+          if (targetSeq > prevCursor) {
+            const hasSkippedUnreadMention = all.some(
+              p => p.seq > prevCursor
+                && p.seq <= targetSeq
+                && p.author !== lowerCaller
+                && (p.mentions.includes(lowerCaller) || p.mentions.includes('all')),
+            )
+            if (!hasSkippedUnreadMention) {
+              deps.board.recordDeliveredSeq(exec.agent.id, targetSeq)
+            }
+          }
+        }
       }
 
+      const mappedPosts = posts.map(p => ({
+        seq: p.seq,
+        author: p.author,
+        tag: p.tag,
+        text: p.text,
+        mentions: p.mentions,
+        screenshots: p.screenshots,
+      }))
+      const nextSince = isTargetedSeqs
+        ? state.boardHeadSeq
+        : (hasMore && posts.length > 0 ? posts[posts.length - 1].seq : state.boardHeadSeq)
+
       return {
+        head: state.boardHeadSeq,
         headSeq: state.boardHeadSeq,
-        posts: posts.map(p => ({
-          seq: p.seq,
-          author: p.author,
-          tag: p.tag,
-          text: p.text,
-          mentions: p.mentions,
-          screenshots: p.screenshots,
-        })),
+        since: effectiveSince,
+        nextSince,
+        count: mappedPosts.length,
+        hasMore,
+        posts: mappedPosts,
       } as unknown as JsonValue
     },
   }))

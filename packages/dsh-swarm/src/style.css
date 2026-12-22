@@ -2047,6 +2047,17 @@
   color: var(--sw-fg-2);
 }
 
+.sw-drawer-card-runtime {
+  background: var(--sw-bg-card);
+  border-color: var(--sw-card-border);
+}
+
+.sw-drawer-default-line {
+  font-size: var(--sw-text-xs);
+  font-weight: var(--sw-weight-medium);
+  color: var(--sw-fg);
+}
+
 .sw-cc-preview {
   display: flex;
   flex-direction: column;

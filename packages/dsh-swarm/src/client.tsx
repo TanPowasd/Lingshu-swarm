@@ -2145,6 +2145,7 @@ export function SwarmPanel({
   const activeMembers = state.members.filter((m) => m.state !== 'killed')
   const unlandedTreeMembers = activeMembers.filter((m) => m.role !== 'coordinator' && m.workspaceMode === 'tree' && !m.landed)
   const unlandedCount = unlandedTreeMembers.length
+  const readyToLandCount = unlandedTreeMembers.filter((m) => m.state !== 'working').length
   const milestoneCount = mergedBoard.filter((m) => m.tag !== 'note').length
   const hasScreenshots = mergedBoard.some((m) => m.screenshots.length > 0)
 
@@ -2830,10 +2831,10 @@ export function SwarmPanel({
               </button>
             </>
           )}
-          {unlandedCount > 0 && (
+          {readyToLandCount > 0 && (
             <>
               <span aria-hidden="true">·</span>
-              <span className="sw-meta-warn">{unlandedCount} 待合入</span>
+              <span className="sw-meta-warn">{readyToLandCount} 待合入</span>
             </>
           )}
           <span aria-hidden="true">·</span>
@@ -2952,9 +2953,9 @@ export function SwarmPanel({
           onClick={() => setMainTab('members')}
         >
           <span>成员与树</span>
-          {unlandedCount > 0 && (
-            <span className="sw-tab-count sw-tab-count-warn" aria-label={`${unlandedCount} 个待合入`}>
-              {unlandedCount}
+          {readyToLandCount > 0 && (
+            <span className="sw-tab-count sw-tab-count-warn" aria-label={`${readyToLandCount} 个待合入`}>
+              {readyToLandCount}
             </span>
           )}
         </button>

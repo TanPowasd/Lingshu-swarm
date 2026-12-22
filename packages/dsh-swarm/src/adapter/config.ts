@@ -8,6 +8,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_SWARM_CONFIG,
+  type DefaultAgentEnv,
   type DshSwarmConfig,
   type ProviderTariff,
   type RoutingPreset,
@@ -71,6 +72,7 @@ export interface VolatileConfig {
   providerPricing?: MaybeVolatile<Readonly<Record<string, ProviderTariff>> | undefined>
   externalAgentsEnabled?: MaybeVolatile<boolean>
   wslEnabled?: MaybeVolatile<boolean>
+  defaultAgentEnv?: MaybeVolatile<DefaultAgentEnv>
   wslDistro?: MaybeVolatile<string>
   pwsh7Path?: MaybeVolatile<string | undefined>
   requirePwsh7?: MaybeVolatile<boolean>
@@ -132,6 +134,7 @@ export const Config = z.object({
   })).volatile(),
   externalAgentsEnabled: z.boolean().default(DEFAULT_SWARM_CONFIG.externalAgentsEnabled).volatile(),
   wslEnabled: z.boolean().default(DEFAULT_SWARM_CONFIG.wslEnabled).volatile(),
+  defaultAgentEnv: z.union(['auto', 'wsl', 'host']).default(DEFAULT_SWARM_CONFIG.defaultAgentEnv).volatile(),
   wslDistro: z.string().default(DEFAULT_SWARM_CONFIG.wslDistro).volatile(),
   pwsh7Path: z.string().volatile(),
   requirePwsh7: z.boolean().default(DEFAULT_SWARM_CONFIG.requirePwsh7).volatile(),
@@ -183,6 +186,10 @@ export function createConfigReader(rawConfig: Partial<Config> | Partial<Volatile
     const boostReasoningEffort = readStr(cfgObj.boostReasoningEffort)
     const verifyCommand = readStr(cfgObj.verifyCommand)
     const activePreset = readStr(cfgObj.activePreset)
+    const envRaw = readVolatile(cfgObj.defaultAgentEnv)
+    const defaultAgentEnv: DefaultAgentEnv = envRaw === 'auto' || envRaw === 'wsl' || envRaw === 'host'
+      ? envRaw
+      : DEFAULT_SWARM_CONFIG.defaultAgentEnv
     const wslDistro = readStr(cfgObj.wslDistro) ?? DEFAULT_SWARM_CONFIG.wslDistro
     const pwsh7Path = readStr(cfgObj.pwsh7Path)
 
@@ -221,6 +228,7 @@ export function createConfigReader(rawConfig: Partial<Config> | Partial<Volatile
       ...(providerPricing !== undefined ? { providerPricing } : {}),
       externalAgentsEnabled: readBool(cfgObj.externalAgentsEnabled, DEFAULT_SWARM_CONFIG.externalAgentsEnabled),
       wslEnabled: readBool(cfgObj.wslEnabled, DEFAULT_SWARM_CONFIG.wslEnabled),
+      defaultAgentEnv,
       wslDistro,
       ...(pwsh7Path !== undefined ? { pwsh7Path } : {}),
       requirePwsh7: readBool(cfgObj.requirePwsh7, DEFAULT_SWARM_CONFIG.requirePwsh7),

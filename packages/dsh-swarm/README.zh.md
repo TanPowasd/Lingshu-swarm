@@ -24,7 +24,7 @@
    - **路径 A1 — GitHub Release `.tgz`（免克隆）：** 从 [GitHub Releases（`latest`）](https://github.com/TanPowasd/Lingshu-swarm/releases/latest) 下载 `.tgz`，用 `sha256sum` / `Get-FileHash` 与 `gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets` 返回的 `.digest` 实时比对（勿把包自身哈希硬编码进包内文档），一致后执行 `dsh plugin --profile web add <tgz路径>`。
    - **路径 A2 — 克隆仓库（`lib/` 已预构建）：** 在仓库根目录优先先跑 `-DryRun` / `--dry-run`，配合 `-SkipBuild` / `--skip-build` 秒装。Windows：`.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild`（仅在用户明确批准后加 `-Yes`）。WSL2/Linux（必须克隆至原生 ext4，严禁 `/mnt/c` 或 `/mnt/f`）：`bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build`（非交互仅在用户批准后加 `--yes`）。也可直接执行 `dsh plugin --profile web add ./packages/dsh-swarm`（自动通过 `cordis.patch.yml` 挂载 `id: dsh-swarm`）。
    - **路径 B — 隔离沙盒：** Windows（全新克隆需先在 `env\win\` 就位 `node.exe` `v24.24.0` 与 `npm ci`）：`.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent` -> `.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7` -> `.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen`。WSL2 原生 ext4（`~/Lingshu-swarm`）：`bash env/wsl/setup-wsl.sh`（或 `.\scripts\dsh-wsl.ps1 -Setup`）-> `bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build` -> `bash scripts/dev-web-wsl.sh --skip-build --no-open`。
-4. **安装后强制自检：** 验证 `--dump-config` 包含 `id: dsh-swarm`（启用 `-RequirePwsh7` 时含 `pwsh-sandbox`）；从源码安装时确认 `lib/{index.js,protocol.js,client.js}` 存在；*（可选，在原生盘执行 `npm install --legacy-peer-deps` 后）* 运行 `npx vitest run test/unit.test.ts`（`41/41` 通过）；确认无残留后台 `dsh`/`node`/`pwsh` 进程。
+4. **安装后强制自检：** 验证 `--dump-config` 包含 `id: dsh-swarm`（启用 `-RequirePwsh7` 时含 `pwsh-sandbox`）；从源码安装时确认 `lib/{index.js,protocol.js,client.js}` 存在；*（可选，在原生盘执行 `npm install --legacy-peer-deps` 后）* 运行 `npx vitest run test/unit.test.ts`（`49/49` 通过）；确认无残留后台 `dsh`/`node`/`pwsh` 进程。
 5. **AI 避坑铁律：** 未经许可绝不碰 `~/.dsh`/`.agents`；Windows 避开 `&&`/`||` 与 PS 5.1 编码/引号陷阱；WSL2 严禁在 `/mnt/c` 或 `/mnt/f` 安装 Linux `node_modules` 或跑 worktree；严禁混用 Windows 与 Linux `node_modules`。完整可复制脚本片段见 [`README.zh.md`](../../README.zh.md)。
 
 ---
@@ -39,11 +39,11 @@
 
 ### 模块化微内核架构（Phase E）
 
-`packages/dsh-swarm/src/` 基于零循环依赖微内核构建（`src/index.ts` `126L`、`14` 个向后兼容薄根门面 `7L–16L`、`109` 个后端 `.ts` 文件 `<= 646L`、`11` 个 UI 文件原封未动；完整 DAG 见 [`docs/dsh-swarm-architecture.zh.md`](../../docs/dsh-swarm-architecture.zh.md) §0）：
+`packages/dsh-swarm/src/` 基于零循环依赖微内核构建（`src/index.ts` `126L`、`14` 个向后兼容薄根门面 `7L–16L`、`112` 个后端 `.ts` 文件 `<= 646L`、`11` 个 UI 文件原封未动；完整 DAG 见 [`docs/dsh-swarm-architecture.zh.md`](../../docs/dsh-swarm-architecture.zh.md) §0）：
 
 - **`src/kernel/`：** `SwarmKernel`（拓扑启动、`ServiceToken<T>` 依赖注入、逆序 `dispose()`）、`DshHookGateway`（纳管全部 `15` 个 `DSH_MANAGED_EVENTS` 的唯一 Cordis Hook 网关，按 `guard -> policy -> bridge -> telemetry` 排布并支持 `disposeScope()`）、`ActionRegistry`（统一鉴权 + Zod 校验 + `SwarmActionError`，支撑全部 `27` 个 RPC/工具/命令）以及 `SwarmEventBus`（`18` 个强类型事件 + `4` 个瀑布流）。
-- **`src/protocol/*` 与 `src/modules/*`（`L0`–`L4` 共 `11` 个 DAG 模块）：** `proc`（唯一 OS 原语出口：`pwsh 7`、`wsl.exe`、`taskkill`、环境脱敏）、`prompt`、`store-board`、`router`、`workspace`、`runners`、`telemetry-sse`、`shadow-verify`、`human-loop`、`orchestrator` 以及 `src/adapter/`（`api-adapters`）。
-- **扩展方式：** 编写实现 `{ id, dependsOn, setup(kctx) }` 的 `SwarmModule` 注册到 `SwarmKernel`，通过 `createServiceToken<T>(...)` 暴露服务，经 `kctx.hooks.on(..., { phase, scope })` 订阅生命周期，经 `kctx.actions.define(...)` 注册统一动作。全部 `4` 项架构红线已固化于 `test/unit.test.ts`（`9/9` 套件、`133/133` 用例）。
+- **`src/protocol/*` 与 `src/modules/*`（`L0`–`L4` 共 `11` 个 DAG 模块）：** `proc`（唯一 OS 原语出口：`pwsh 7`、`wsl.exe`、`taskkill`、环境脱敏）、`prompt`、`store-board`、`router`、`workspace`、`runners`（含零密钥 stdio 隧道回环 `wsl-llm-bridge.ts`）、`telemetry-sse`、`shadow-verify`（含 `batch.ts` 多树联合原子 `verifyAndLandBatch`）、`human-loop`、`orchestrator` 以及 `src/adapter/`（`api-adapters`，含解耦单飞 `waitForInitialWslProbe`）。
+- **扩展方式：** 编写实现 `{ id, dependsOn, setup(kctx) }` 的 `SwarmModule` 注册到 `SwarmKernel`，通过 `createServiceToken<T>(...)` 暴露服务，经 `kctx.hooks.on(..., { phase, scope })` 订阅生命周期，经 `kctx.actions.define(...)` 注册统一动作。全部 `4` 项架构红线已固化于 `test/unit.test.ts`（v5 `9/9` 套件、`142/142` 用例）。`muyusvip / deepseek-v4.1-flash` 真机 A/B 实测与诚实盈亏边界见 [`docs/env-verification-report.zh.md`](../../docs/env-verification-report.zh.md) §6.5。
 
 ---
 
@@ -189,8 +189,9 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 | `circuitBreakerThreshold` | `integer` (`>= 1`) | `2` | 触发路由熔断器断开前的连续失败次数 |
 | `circuitBreakerCooldownMs` | `integer` (`>= 5000`) | `60000` | 熔断后进入 `half_open` 单探针恢复前的冷却时间（毫秒） |
 | `providerPricing` | `Record<string, ProviderTariff>`（可选） | *未设置* | 实时 Token 与账本核算使用的分提供商 / 分模型单价覆盖 |
-| `externalAgentsEnabled` | `boolean` | `true` | 是否启用外部 CLI/ACP 执行器派发（`claude`、`codex`、`wsl:*`） |
+| `externalAgentsEnabled` | `boolean` | `true` | 是否启用外部 CLI/ACP 执行器派发（`claude`、`codex`、`wsl:claude`、`wsl:codex`；内置 `wsl:dsh` 始终放行） |
 | `wslEnabled` | `boolean` | `true` | 是否启用 `wsl:*` 代理及 `/mnt/<drive>` 工作树的 WSL2 桥接执行 |
+| `defaultAgentEnv` | `'auto' \| 'wsl' \| 'host'` | `'auto'` | 内置 `dsh` 工蜂默认执行环境（`'auto'` 优先经零密钥 `wsl-llm-bridge` 走 WSL2 ext4，不可用时回退宿主；`'host'` / 显式 `host:dsh` 强制 Windows 宿主） |
 | `wslDistro` | `string` | `'Ubuntu-24.04'` | 默认 WSL2 发行版名称（经 `SAFE_WSL_DISTRO_RE` 严格校验） |
 | `pwsh7Path` | `string`（可选） | *未设置* | 便携版 `pwsh.exe` 显式路径覆盖（如 `env/win/pwsh/pwsh.exe`） |
 | `requirePwsh7` | `boolean` | `false` | Windows 沙盒命令缺少 PowerShell 7.4+ 时是否快速失败 |
@@ -232,7 +233,7 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 
 | 工具 | 核心 LLM 参数 | 说明 |
 |---|---|---|
-| `swarm` | `action`（协调者 `8` 项 / worker `6` 项）、`name`、`role`、`brief`、`workspace`、`ownedPaths`、`fork`、`agent?`、`tier`、`model`、`n`、`tasks`、`reason`、`force?`、`title?`（协调者）、`planItems?`（协调者） | 管理花名册（含异构 `agent`：`dsh`/`claude`/`codex`/`wsl:*`）、增量 `plan` upsert、默认影子验证合入 `land`、热切模型或未合入保护 `kill`（`force: true` 放弃未合入改动） |
+| `swarm` | `action`（协调者 `8` 项 / worker `6` 项）、`name`、`role`、`brief`、`workspace`、`ownedPaths`、`fork`、`agent?`、`tier`、`model`、`n`、`tasks`、`reason`、`force?`、`title?`（协调者）、`planItems?`（协调者） | 管理花名册（含 `dsh`/`host:dsh`/`wsl:dsh`/`claude`/`codex`/`wsl:*`）、增量 `plan` upsert、原子影子验证合入 `land`（多树批合入用 `name: "all"` 或 `"w1,w2"`）、热切模型或未合入保护 `kill`（`force: true` 放弃未合入改动） |
 | `post_message` | `text`, `tag?`, `meta?` | 向 `main` 公共板追加 `#seq` 消息，自动解析 `@mentions`、leading 标签及 `Screenshot:` 路径并唤醒目标同伴（`isConcurrencySafe: false`） |
 | `read_board` | `since?`, `limit?=20`, `seqs?`, `status?` | 增量拉取（`since`）、定点提取（`seqs`）或查看花名册与任务摘要（`status: true`）（`isConcurrencySafe: true`） |
 | `swarm_wait` | `since?`, `mentions_only?=true` | 原子检查是否有 `seq > effectiveSince` 的未读消息（`since` 可选且由内核强制钳制为 `<= deliveredCursor`）；若无则零 token 休眠 |

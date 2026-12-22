@@ -42,7 +42,16 @@ export function createWorkerHooksBridge(deps: WorkerHooksBridgeDeps): WorkerHook
         info.rootAgent,
         info.member.name,
         info.member.role,
-        { store, sessions, worktrees, board, getConfig, telemetry, getAvailableAgents: () => envProbes.getCachedAgents() },
+        {
+          store,
+          sessions,
+          worktrees,
+          board,
+          getConfig,
+          telemetry,
+          getAvailableAgents: () => envProbes.getCachedAgents(),
+          ensureWslStatus: () => envProbes.waitForInitialWslProbe(),
+        },
       )
       const disposePrompt = promptSvc.installWorker({
         sessionId: info.rootAgent.id,

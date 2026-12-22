@@ -114,6 +114,37 @@ function formatPressureLabel(load: SystemLoadSnapshot): string {
   return '充裕'
 }
 
+function resolveDefaultRuntimeSummary(env: EnvironmentStatusReply): {
+  readonly label: string
+  readonly modeTag: string
+  readonly badgeClass: string
+  readonly hint: string
+} {
+  const configured = env.defaultAgentEnv ?? 'auto'
+  const effective = env.effectiveDefaultEnv ?? (
+    env.wsl.available && env.wsl.isolatedEnvReady && configured !== 'host' ? 'wsl' : 'host'
+  )
+  if (effective === 'wsl') {
+    const isAuto = configured === 'auto'
+    return {
+      label: isAuto ? '默认底座：WSL2 ext4（自动优先）' : '默认底座：WSL2 ext4（固定）',
+      modeTag: isAuto ? '自动优先' : '强制 WSL2',
+      badgeClass: 'sw-pill sw-pill-ok',
+      hint: '新工蜂默认运行在 WSL2 ext4 隔离工作树内；不可用或涉及宿主专属命令时自动回退宿主机。',
+    }
+  }
+  const hostName = env.wsl.platform === 'win32' || env.pwsh.available ? '宿主机 pwsh 7' : '宿主机'
+  const isFallback = configured !== 'host'
+  return {
+    label: `默认底座：${hostName}`,
+    modeTag: configured === 'host' ? '手动固定' : '自动回退',
+    badgeClass: isFallback ? 'sw-pill sw-pill-warn' : 'sw-pill',
+    hint: configured === 'host'
+      ? '已配置为固定使用宿主机执行层；设 defaultAgentEnv 为 auto 可开启 WSL2 ext4 自动优先。'
+      : 'WSL2 ext4 隔离底座当前未就绪，已自动回退至宿主机执行层。',
+  }
+}
+
 export function EnvDrawer({
   open,
   sessionId,
@@ -335,6 +366,7 @@ export function EnvDrawer({
   const pwsh: PwshEnvironmentStatus | undefined = env?.pwsh
   const wsl: WslEnvironmentStatus | undefined = env?.wsl
   const systemLoad: SystemLoadSnapshot | null = liveTelemetry?.systemLoad ?? env?.systemLoad ?? null
+  const defaultRuntime = env ? resolveDefaultRuntimeSummary(env) : null
 
   return (
     <div
@@ -607,9 +639,26 @@ export function EnvDrawer({
             </div>
           )}
 
-          {/* TAB 3: 执行底座 (PWSH7 + WSL2 ext4 + Space Load Monitor) */}
+          {/* TAB 3: 执行底座 (Default Runtime + PWSH7 + WSL2 ext4 + Space Load Monitor) */}
           {tab === 'runtime' && (
             <>
+              <div className="sw-drawer-card sw-drawer-card-runtime">
+                <div className="sw-drawer-card-head">
+                  <strong>当前生效默认底座</strong>
+                  {defaultRuntime && (
+                    <span className={defaultRuntime.badgeClass}>{defaultRuntime.modeTag}</span>
+                  )}
+                </div>
+                {!defaultRuntime ? (
+                  <span className="sw-stat-label">正在获取默认执行底座状态…</span>
+                ) : (
+                  <div className="sw-drawer-kv">
+                    <span className="sw-drawer-default-line">{defaultRuntime.label}</span>
+                    <span className="sw-drawer-row-sub">{defaultRuntime.hint}</span>
+                  </div>
+                )}
+              </div>
+
               <div className="sw-drawer-card">
                 <div className="sw-drawer-card-head">
                   <strong>PowerShell 7 执行层</strong>

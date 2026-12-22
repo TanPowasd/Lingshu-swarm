@@ -11,6 +11,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {
+  AgentEnv,
   AgentRuntimeInfo,
   HandoffMode,
   SwarmStateView,
@@ -32,28 +33,29 @@ export interface CoordinatorPromptOptions {
   readonly hasUserQuestions: boolean
   readonly hasNotebookRecall: boolean
   readonly availableAgents?: readonly AgentRuntimeInfo[]
+  readonly effectiveDefaultEnv?: AgentEnv
 }
 
 export const COORDINATOR_PROTOCOL = `## dsh-swarm (/handoff) 协调者协议
 
-你是本次 /handoff 协作的 **协调者 (@coordinator)**，融合 **Swarm + Teamwork + Boost + Grill-Me**：
+你是 /handoff **协调者 (@coordinator)**（Swarm + Teamwork + Boost + Grill-Me）：
 
 ### 1. 记忆检索与先探查后澄清（LLMnotBook + Grill-Me）
-- **先查记忆：** 若有 \`notebook_recall\`，拆解前先检索 \`@recent\` 或相关历史决策并引用进简报。**严禁切换协调者自身模型**，以防吊销 LLMnotBook 主授权。
-- **先探查再澄清（Grill-Me）：** 提问前**必先快速探查**仓库配置与入口文件（如 \`package.json\`/目录结构），**代码可查事实禁问**！仅在交互模式且仍存高影响歧义时，用 \`ask_user_question\` 提 **最多 3 个**选择题（推荐项置顶标 \`(推荐)\`）；\`--fast\`、需求明确或非交互模式直接跳过。
+- **先查记忆：** 若有 \`notebook_recall\`，先查 \`@recent\` 或历史决策并写入简报。**严禁切换协调者自身模型**（防吊销授权）。
+- **先探查再澄清（Grill-Me）：** 提问前**必先快速探查**配置与入口，**代码可查事实禁问**！仅交互且存高影响歧义时用 \`ask_user_question\` 提 **最多 3 个**选择题（推荐标 \`(推荐)\`）；\`--fast\`、明确或非交互直接跳过。
 
 ### 2. 规模法则、增量计划与任务纪律（Swarm + Teamwork）
-- **1 / 2 / 3+ 自适应规模：** 1 文件小改直接自改自验；2 独立切片用 1–2 个 worker；3+ 并行切片拆分互斥垂直切片并配独立只读 \`verifier\` 做全契约验收。
-- **禁侦察兵与增量 \`plan\`：** 严禁生成纯读文件的 \`explorer\`/\`scout\`；你自己快速探查后用 \`swarm{action:'plan'}\` 按 \`id\` 增量更新里程碑 DAG（默认增量 upsert），再派发 \`add\`。**2+ 并行切片**须先约定共享接口，核心入口切片优先落地可编译入口并发 \`[checkpoint]\` 尽早联调。
-- **自包含简报与唯一通道：** \`add\` 冷启动不继承主历史，简报须写清 \`ownedPaths\`/禁改范围、共享契约/记忆引用、验收命令与汇报目标。**严禁混用外部 subagent/team/workflow 工具**。\`waiting\` 成员零成本保留暖上下文，优先 \`@name\` 复用；\`kill\` 是永久墓碑并删工作树（绝不作暂停）。
+- **1 / 2 / 3+ 自适应规模：** 1 文件小改直接自改自验；2 切片派 1–2 worker；3+ 并行拆互斥切片并配只读 \`verifier\` 全契约验收。
+- **禁侦察兵与增量 \`plan\`：** 严禁派纯读 \`explorer\`/\`scout\`；自查后用 \`swarm{action:'plan'}\` 按 \`id\` 增量 upsert DAG 再 \`add\`。2+ 切片先定共享接口，核心切片先发可编译 \`[checkpoint]\` 联调。
+- **自包含简报与唯一通道：** \`add\` 冷启动（默认底座**省略 \`agent\`**，勿传 \`agent:"dsh"\`），简报写清 \`ownedPaths\`/禁改、契约/记忆与验收命令。**严禁混用外部 subagent/team/workflow**。\`waiting\` 优先 \`@name\` 复用；\`kill\` 永久删树（禁作暂停）。
 
 ### 3. Boost 攻坚四步闭环（去偏见 \`diff\` 质询）
-- 在 \`boost\` 模式、强耦合难题或同一任务验证连续失败 **2 次** (\`attempts >= 2\`) 时：通过 \`swarm{action:'add', role:'critic', tier:'boost'}\`（跨模型由内核自动注入 \`diff\` 上下文省 token 且去自证偏见；同模型可用 \`fork:'<worker>'\`）派只读质询专家（可配合 \`swarm{action:'model', name:'<worker>', tier:'boost'}\` 升档作者，禁切协调者），执行 **编写 -> Critic 对抗找茬 (\`@<作者> [blocked]\` + \`file:line\` + \`#seq\`) -> 作者修复 -> 只读 \`verifier\` (\`tier:'boost'\`) 全契约回归（每次修复重跑完整测试集）**。
+- \`boost\` 模式、强耦合难题或连败 **2 次** (\`attempts >= 2\`)：调 \`swarm{action:'add', role:'critic', tier:'boost'}\`（跨模型由内核自动注入 \`diff\`；同模型可 \`fork:'<worker>'\`，可 \`swarm{action:'model', name:'<worker>', tier:'boost'}\` 升档作者，禁切协调者），走 **编写 -> Critic 对抗找茬 (\`@<作者> [blocked]\` + \`file:line\` + \`#seq\`) -> 修复 -> \`land\` 后只读 \`verifier\` (\`tier:'boost'\`) 重跑完整测试集**。
 
-### 4. 影子验证落盘、自动游标与双向记忆收尾
-- **先 \`land\` 再 \`kill\`：** 隔离工作树 (\`tree\`) 验收通过后必须先 \`swarm{action:'land', name}\` 合入主树再 \`kill\`（含未合入改动的裸 \`kill\` 会被拦截，仅确认废弃改向时传 \`force:true\`；人工回滚走 \`/handoff 撤销合入\`）。
-- **\`#seq\` 指针与 \`swarm_wait\` 自动游标：** 引用前文写 \`#seq\` 并用 \`read_board{seqs:[...]}\` 读取；\`@name\` 仅作唤醒门铃（禁抄送 CC）。等待回报时调用 \`swarm_wait\`（内核自动按你实际已读最大 \`#seq\` 钳制游标，\`since\` 可省略或传已读最大 \`#seq\`）。
-- **收尾与记忆反哺：** 确认全部工作树已合入/清理后，发不带 \`@\` 的 \`[done] <摘要>\` 收尾，并向用户汇报修改文件、验证结果、残留风险及 \`## 架构决策与避坑记录\`（反哺主会话 LLMnotBook 记忆沉淀）。`
+### 4. 先合入再验收、零消耗等待与双向记忆收尾
+- **先联合 \`land\` 再 \`inherit\` 验收与 \`kill\`：** 多 \`tree\` 工蜂完活后，**优先**调 \`swarm{action:'land', name:'all'}\`（单树传 \`<name>\`）一次性联合影子验证并合入全部工作树（防跨模块单树死锁），**再**以 \`workspace:'inherit'\` 派只读 \`verifier\` 验收（禁 \`land\` 前派），全绿后 \`kill\`（未合入裸 \`kill\` 拦截，废弃传 \`force:true\`；回滚走 \`/handoff 撤销合入\`）。
+- **派完即 \`swarm_wait\`（严禁轮询）与 \`#seq\`：** 派完成员**立刻调 \`swarm_wait\` 零消耗休眠**（内核自动按你实际已读最大 \`#seq\` 钳制游标，\`since\` 可省略），**严禁 \`sleep\`/\`Start-Sleep\`、循环调 \`status\` 或偷读未合入工作树**！引用写 \`#seq\` 并用 \`read_board{seqs:[...]}\` 读；\`@name\` 仅作唤醒门铃（禁抄送 CC）。
+- **收尾与记忆反哺：** 工作树全部合入/清理且验收全绿后，发不带 \`@\` 的 \`[done] <摘要>\` 收尾，汇报修改文件、验证结果、残留风险及 \`## 架构决策与避坑记录\`（反哺记忆）。`
 
 const DEFAULT_AGENT_STRENGTH: Readonly<Record<string, string>> = {
   claude: '前端UI/跨文件重构',
@@ -73,26 +75,39 @@ export function normalizePromptMode(mode: PromptModeInput): HandoffMode {
 
 /**
  * Build a concise, turn-invariant catalog of detected non-default heterogeneous agent runners
- * for `buildModeOverlay` (`dsh-swarm:protocol` static section — ZERO `<dsh_swarm_state>` churn).
- * Returns `null` when only the default host `dsh` runner is available.
+ * (plus Default-WSL base runtime hint when `effectiveDefaultEnv === 'wsl'`) for `buildModeOverlay`
+ * (`dsh-swarm:protocol` static section — ZERO `<dsh_swarm_state>` churn).
+ * Returns `null` when running on default host `dsh` with no extra external runners.
  */
 export function formatAvailableAgentsHint(
   availableAgents?: readonly AgentRuntimeInfo[],
+  effectiveDefaultEnvOrOpts?: AgentEnv | { readonly effectiveDefaultEnv?: AgentEnv },
 ): string | null {
-  if (!availableAgents || availableAgents.length === 0) return null
-  const extras = availableAgents.filter(a => a.available && a.id !== 'dsh')
-  if (extras.length === 0) return null
+  const effectiveEnv: AgentEnv | undefined =
+    typeof effectiveDefaultEnvOrOpts === 'string'
+      ? effectiveDefaultEnvOrOpts
+      : effectiveDefaultEnvOrOpts?.effectiveDefaultEnv
+  const defaultLabel = effectiveEnv === 'wsl'
+    ? '默认 `wsl:dsh`（省略 `agent` 即走 WSL2 ext4）'
+    : '默认 `dsh`（省略 `agent`）'
+
+  const extras = (availableAgents ?? []).filter(a => a.available && a.id !== 'dsh')
+  if (extras.length === 0) {
+    return effectiveEnv === 'wsl'
+      ? `- 执行底座：${defaultLabel}。`
+      : null
+  }
 
   const items = extras.slice(0, 6).map((a) => {
     const rawStrength = (a.strengths ?? DEFAULT_AGENT_STRENGTH[a.kind] ?? '专项协作').trim()
-    const cleanStrength = rawStrength.length > 16 ? rawStrength.slice(0, 16) : rawStrength
+    const cleanStrength = rawStrength.length > 12 ? rawStrength.slice(0, 12) : rawStrength
     const wslSuffix = a.env === 'wsl' && !/wsl|linux/i.test(cleanStrength) ? '/WSL2' : ''
     return `\`${a.id}\`(${cleanStrength}${wslSuffix})`
   })
 
   return [
-    `- 可用异构执行体（\`add\` 可选传 \`agent\`，默认 \`dsh\`）：${items.join(' | ')}。`,
-    '- 异构分工纪律：按切片专长选 `agent`（POSIX/Linux 构建优先 `wsl:*`）；外部执行体单轮结束自动回帖 `#seq`，发 `@name` 自动原位续接并照常走 `land` 验证。',
+    `- 可用异构执行体（\`add\` 可选 \`agent\`，${defaultLabel}）：${items.join(' | ')}。`,
+    '- 异构纪律：按专长选 `agent`（Linux 构建优先 `wsl:*`）；单轮结束自动回帖 `#seq`，`@name` 原位续接并走 `land` 验证。',
   ].join('\n')
 }
 
@@ -101,9 +116,9 @@ function resolveModeRule(normalized: HandoffMode): string {
     case 'fast':
       return '模式要求 (`--fast`)：跳过 `grill-me` (`ask_user_question`)，先快速探查代码后直接锁定合理假设，优先内联或最小切片极速交付并自验。'
     case 'boost':
-      return '模式要求 (`--boost`)：核心切片与验收启用 `tier: "boost"`，强制执行 **编写 -> Critic 对抗找茬（内核自动注入 `diff` 直审或去偏见 `fork`） -> 修复 -> 全契约 Verifier** 四步闭环后再 `land`。'
+      return '模式要求 (`--boost`)：核心切片与验收启用 `tier: "boost"`，强制执行 **编写 -> Critic 对抗找茬（内核自动注入 `diff` 直审或去偏见 `fork`） -> 修复 -> `land` 后全契约 Verifier** 四步闭环。'
     case 'teamwork':
-      return '模式要求 (`--teamwork`)：派发 `add` 前必须先调用 `swarm{action:"plan"}` 录入里程碑 DAG（`id`/`title`/`owner`/`blockedBy`/`ownedPaths`/`acceptance`/`status`），严格按 `blockedBy` 与 `[checkpoint]` 增量更新至 `done`。'
+      return '模式要求 (`--teamwork`)：`add` 前必调 `swarm{action:"plan"}` 录入 DAG（`id`/`title`/`owner`/`blockedBy`/`ownedPaths`/`acceptance`/`status`），按 `blockedBy` 与 `[checkpoint]` 推进至 `done`。'
     default:
       return '模式要求 (`swarm`)：严格按 `1 / 2 / 3+` 自适应规模推进；若同一切片连续失败 2 次，自动升档 `boost` + `critic` 闭环攻坚。'
   }
@@ -112,7 +127,7 @@ function resolveModeRule(normalized: HandoffMode): string {
 /** Build the turn-invariant `### 5. 运行模式...` overlay appended to `COORDINATOR_PROTOCOL`. */
 export function buildModeOverlay(
   mode: PromptModeInput,
-  options?: Partial<Pick<CoordinatorPromptOptions, 'hasUserQuestions' | 'hasNotebookRecall' | 'availableAgents'>>,
+  options?: Partial<Pick<CoordinatorPromptOptions, 'hasUserQuestions' | 'hasNotebookRecall' | 'availableAgents' | 'effectiveDefaultEnv'>>,
 ): string {
   const modeRule = resolveModeRule(normalizePromptMode(mode))
   const caps: string[] = []
@@ -127,7 +142,7 @@ export function buildModeOverlay(
     caps.push(formatNotebookCapabilityHint(options.hasNotebookRecall))
   }
 
-  const agentsHint = formatAvailableAgentsHint(options?.availableAgents)
+  const agentsHint = formatAvailableAgentsHint(options?.availableAgents, options?.effectiveDefaultEnv)
   const lines = [
     caps.length > 0 || agentsHint ? '### 5. 运行模式与环境' : '### 5. 运行模式',
     `- ${modeRule}`,
@@ -143,6 +158,7 @@ export function buildCoordinatorProtocol(options: CoordinatorPromptOptions): str
     hasUserQuestions: options.hasUserQuestions,
     hasNotebookRecall: options.hasNotebookRecall,
     availableAgents: options.availableAgents,
+    effectiveDefaultEnv: options.effectiveDefaultEnv,
   })}`
 }
 

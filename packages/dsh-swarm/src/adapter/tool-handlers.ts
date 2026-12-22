@@ -11,19 +11,19 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { listAvailableModels, type SwarmSessionManager } from '../modules/orchestrator/index.js'
-import { verifyAndLand } from '../modules/shadow-verify/index.js'
+import { verifyAndLand, verifyAndLandBatch } from '../modules/shadow-verify/index.js'
 import type { SwarmBoardRuntime, SwarmStore } from '../modules/store-board/index.js'
 import type { LiveTelemetryHub } from '../modules/telemetry-sse/index.js'
 import type { SwarmWorktreeManager } from '../modules/workspace/index.js'
 import {
   DEFAULT_CHANNEL,
+  DEFAULT_SWARM_CONFIG,
   isTaskReady,
   isValidMemberName,
   mergePlanTasks,
   parseAgentRuntimeSpec,
   type AgentRuntimeInfo,
   type DshSwarmConfig,
-  type LandResult,
   type MemberRole,
   type ModelTier,
   type PlanTask,
@@ -31,9 +31,12 @@ import {
   type WorkerContextMode,
   type WorkerRole,
   type WorkspaceMode,
+  type WslEnvironmentStatus,
 } from '../protocol/index.js'
+import { isDefaultWslAllowedByHost } from './env-probes.js'
 import {
   compileArchitectureLessonsSection,
+  executeSwarmLandAction,
   finalizeSuccessfulLand,
   formatRosterText,
 } from './tool-lessons.js'
@@ -46,6 +49,7 @@ export interface SwarmToolsDeps {
   readonly getConfig: () => DshSwarmConfig
   readonly telemetry?: LiveTelemetryHub
   readonly getAvailableAgents?: () => readonly AgentRuntimeInfo[] | undefined
+  readonly ensureWslStatus?: () => Promise<WslEnvironmentStatus>
 }
 
 export interface PlanTaskInput {
@@ -196,10 +200,34 @@ export async function executeSwarmToolAction(params: {
 
       const cfg = deps.getConfig()
       const rawAgent = typeof args.agent === 'string' && args.agent.trim().length > 0 ? args.agent.trim() : undefined
-      const runtimeSpec = parseAgentRuntimeSpec(rawAgent)
+      const role: WorkerRole = (args.role as WorkerRole | undefined) ?? 'worker'
+      const requestedWs: WorkspaceMode = (args.workspace as WorkspaceMode | undefined) ?? cfg.defaultWorkspace
+      const hasFork = args.fork !== undefined && args.fork.trim().length > 0
+
+      let autoSelectedWsl = false
+      let autoEnvFallbackReason: string | undefined
+      let runtimeSpec = parseAgentRuntimeSpec(rawAgent)
       if (runtimeSpec === null) {
         const avail = deps.getAvailableAgents?.()?.filter(a => a.available).map(a => a.id) ?? ['dsh']
         throw new Error(`dsh-swarm: invalid agent "${args.agent}" (available: ${avail.join(', ')})`)
+      }
+      if (rawAgent === undefined || rawAgent.toLowerCase() === 'dsh') {
+        const allowAutoByHost = isDefaultWslAllowedByHost(cfg, {
+          model: rootAgent.model,
+          ctx: targetCtx as { get(name: string): unknown },
+        })
+        if (requestedWs === 'tree' && !hasFork && allowAutoByHost) {
+          const wslStatus = await deps.ensureWslStatus?.()
+          if (wslStatus?.available && wslStatus.isolatedEnvReady) {
+            const wslDsh = parseAgentRuntimeSpec('wsl:dsh')
+            if (wslDsh !== null) {
+              runtimeSpec = wslDsh
+              autoSelectedWsl = true
+            }
+          } else {
+            autoEnvFallbackReason = `WSL2 隔离环境未就绪（${wslStatus?.error ?? 'isolatedEnvReady=false'}），已自动回退宿主机 dsh`
+          }
+        }
       }
       if (runtimeSpec.kind !== 'dsh' && cfg.externalAgentsEnabled === false) {
         throw new Error(`dsh-swarm: external agent "${runtimeSpec.id}" is disabled by config (available: dsh)`)
@@ -208,7 +236,7 @@ export async function executeSwarmToolAction(params: {
         const avail = deps.getAvailableAgents?.()?.filter(a => a.available && a.env !== 'wsl').map(a => a.id) ?? ['dsh']
         throw new Error(`dsh-swarm: WSL runtime "${runtimeSpec.id}" is disabled by config (available: ${avail.join(', ')})`)
       }
-      if (rawAgent !== undefined && runtimeSpec.kind !== 'acp') {
+      if (rawAgent !== undefined && !autoSelectedWsl && runtimeSpec.kind !== 'acp') {
         const catalog = deps.getAvailableAgents?.()
         if (catalog && catalog.length > 0) {
           const match = catalog.find(a => a.id === runtimeSpec.id)
@@ -218,9 +246,6 @@ export async function executeSwarmToolAction(params: {
           }
         }
       }
-
-      const role: WorkerRole = (args.role as WorkerRole | undefined) ?? 'worker'
-      const requestedWs: WorkspaceMode = (args.workspace as WorkspaceMode | undefined) ?? cfg.defaultWorkspace
       const shards = Array.isArray(args.tasks) && args.tasks.length > 0
         ? args.tasks.map((t, idx) => ({ name: `${baseName}-${idx + 1}`, slice: t }))
         : args.n !== undefined && args.n > 1
@@ -290,6 +315,7 @@ export async function executeSwarmToolAction(params: {
       }> = []
 
       for (const s of shards) {
+        let effectiveSpec = runtimeSpec
         let wsMode: WorkspaceMode = requestedWs
         let wsPath = rootCwd
         let baseSha: string | undefined
@@ -300,7 +326,7 @@ export async function executeSwarmToolAction(params: {
           const tree = await deps.worktrees.createTree(
             rootCwd,
             s.name,
-            runtimeSpec.env === 'wsl'
+            effectiveSpec.env === 'wsl'
               ? { agentEnv: 'wsl', wslDistro: cfg.wslDistro }
               : {},
           )
@@ -309,8 +335,12 @@ export async function executeSwarmToolAction(params: {
           baseSha = tree.baseSha
           if (tree.agentEnv === 'wsl') {
             wslWorkspacePath = tree.workspacePath
+          } else if (autoSelectedWsl) {
+            effectiveSpec = parseAgentRuntimeSpec('dsh') ?? effectiveSpec
           }
-          fallbackReason = tree.fallbackReason
+          fallbackReason = [autoEnvFallbackReason, tree.fallbackReason].filter(Boolean).join('；') || undefined
+        } else if (autoEnvFallbackReason) {
+          fallbackReason = autoEnvFallbackReason
         }
 
         try {
@@ -339,9 +369,9 @@ export async function executeSwarmToolAction(params: {
             fork: args.fork,
             tier: args.tier as ModelTier | undefined,
             model: args.model,
-            agent: runtimeSpec.id,
+            agent: effectiveSpec.id,
             ...(wslWorkspacePath ? { wslWorkspacePath } : {}),
-            ...(runtimeSpec.env === 'wsl' ? { wslDistro: cfg.wslDistro } : {}),
+            ...(effectiveSpec.env === 'wsl' ? { wslDistro: cfg.wslDistro } : {}),
             initialBrief: dispatchText,
             initialBriefFromSeq: boardEntry.seq,
             signal: exec.signal,
@@ -350,7 +380,8 @@ export async function executeSwarmToolAction(params: {
           spawned.push({
             name: member.name,
             role,
-            ...(member.agentRuntime && member.agentRuntime !== 'dsh' ? { agent: member.agentRuntime } : {}),
+            agent: member.agentRuntime ?? effectiveSpec.id,
+            ...(member.agentEnv ? { agentEnv: member.agentEnv } : {}),
             workspaceMode: member.workspaceMode,
             workspacePath: member.workspacePath,
             model: member.model,
@@ -380,67 +411,23 @@ export async function executeSwarmToolAction(params: {
     }
 
     case 'land': {
-      const targetName = (args.name ?? '').trim().toLowerCase()
-      if (!targetName) throw new Error('dsh-swarm: land 需要提供成员 name')
-      const member = state.members.find(m => m.name === targetName)
-      if (member === undefined) throw new Error(`dsh-swarm: 未找到成员 "${args.name}"`)
-      if (!isCoordinator && member.spawnedBy !== lowerCaller) {
-        throw new Error(`dsh-swarm: 无权合入非自己生成的成员 "${targetName}"`)
-      }
-
-      const cfg = deps.getConfig()
-      const res: LandResult = cfg.shadowIntegration !== false
-        ? await verifyAndLand({
-            rootCwd,
-            member,
-            worktrees: deps.worktrees,
-            verifyCommand: cfg.verifyCommand,
-            skipVerify: false,
-            telemetry: deps.telemetry,
-            rootSessionId: rootAgent.id,
-            signal: exec.signal,
-            wslDistro: cfg.wslDistro,
-            ...(cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {}),
-            requirePwsh7: cfg.requirePwsh7,
-            logDir: join(rootCwd, '.dsh-swarm', 'logs'),
-          })
-        : await deps.worktrees.landTree(
-            rootCwd,
-            member.name,
-            member.workspacePath,
-            member.baseSha,
-          )
-
-      if (res.ok) {
-        const finalized = await finalizeSuccessfulLand({
-          store: deps.store,
-          board: deps.board,
-          worktrees: deps.worktrees,
-          rootAgent,
-          member,
-          res,
-          author: lowerCaller,
-          authorRole: callerRole,
-        })
-        return {
-          ...res,
-          fullyLanded: finalized.fullyLanded,
-          ...(finalized.remainingFiles.length > 0 ? { remainingUnlandedFiles: finalized.remainingFiles } : {}),
-          dagAdvance: finalized.dagAdvance,
-        } as unknown as JsonValue
-      }
-
-      if (res.shadowVerify?.phase === 'failed') {
-        const tail = res.shadowVerify.tailLines?.slice(-10).join('\n') || res.conflict || res.summary
-        await deps.board.postMessage(rootAgent, {
-          author: lowerCaller,
-          authorRole: callerRole,
-          tag: 'blocked',
-          text: `@${member.name} [blocked] 影子集成验证未通过（主工作树保持洁净未修改）：${res.shadowVerify.summary ?? res.summary}\n${tail}`.slice(0, 2_000),
-          meta: { kind: 'shadow-verify-failed', member: member.name },
-        }).catch(() => {})
-      }
-      return res as unknown as JsonValue
+      return await executeSwarmLandAction({
+        rawName: args.name ?? '',
+        state,
+        rootAgent,
+        isCoordinator,
+        lowerCaller,
+        callerRole,
+        store: deps.store,
+        board: deps.board,
+        worktrees: deps.worktrees,
+        cfg: deps.getConfig(),
+        telemetry: deps.telemetry,
+        ensureWslStatus: deps.ensureWslStatus,
+        signal: exec.signal,
+        verifyAndLandFn: verifyAndLand,
+        verifyAndLandBatchFn: verifyAndLandBatch,
+      })
     }
 
     case 'model': {

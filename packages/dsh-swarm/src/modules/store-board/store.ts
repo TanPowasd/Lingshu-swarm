@@ -40,6 +40,55 @@ import {
 import { swarmProjectionDefinition, type SwarmProjectionHandle } from './state-projection.js'
 import { swarmSummaryProjectionDefinition, type SwarmSummaryProjectionHandle } from './summary-projection.js'
 
+function normalizeDoubleEscapedNewlines(text: string): string {
+  if (!text.includes('\\n') || text.includes('\n')) return text
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === '`') {
+      let tickLen = 1
+      while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen += 1
+      const fence = '`'.repeat(tickLen)
+      let search = i + tickLen
+      let close = -1
+      while (search < text.length) {
+        const hit = text.indexOf(fence, search)
+        if (hit === -1) break
+        const prevTick = hit > 0 && text[hit - 1] === '`'
+        const nextTick = hit + tickLen < text.length && text[hit + tickLen] === '`'
+        if (!prevTick && !nextTick) {
+          close = hit
+          break
+        }
+        search = hit + 1
+      }
+      if (close !== -1) {
+        out += text.slice(i, close + tickLen)
+        i = close + tickLen
+      } else {
+        out += fence
+        i += tickLen
+      }
+      continue
+    }
+    if (text[i] === '\\') {
+      let bs = 1
+      while (i + bs < text.length && text[i + bs] === '\\') bs += 1
+      if (bs % 2 === 1 && text[i + bs] === 'n') {
+        out += '\\'.repeat(bs - 1) + '\n'
+        i += bs + 1
+      } else {
+        out += '\\'.repeat(bs)
+        i += bs
+      }
+      continue
+    }
+    out += text[i]
+    i += 1
+  }
+  return out
+}
+
 export class SwarmStore {
   private handle: SwarmProjectionHandle | undefined
   private summaryHandle: SwarmSummaryProjectionHandle | undefined
@@ -107,7 +156,11 @@ export class SwarmStore {
   ): BoardMessage {
     const current = this.getState(session)
     const nextSeq = input.seq ?? ((current?.handoffId === input.handoffId ? current.boardHeadSeq : 0) + 1)
-    return writeBoardRecord(session, { ...input, seq: nextSeq }).record
+    return writeBoardRecord(session, {
+      ...input,
+      text: normalizeDoubleEscapedNewlines(input.text),
+      seq: nextSeq,
+    }).record
   }
 
   saveRoster(session: Session, input: AppendRosterInput): RosterSnapshotRecord {

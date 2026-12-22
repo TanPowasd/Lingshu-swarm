@@ -128,7 +128,7 @@ bash scripts/dev-web-wsl.sh --skip-build --no-open
    - Windows 沙盒：`$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
    - WSL2 沙盒：`bash scripts/dsh-wsl.sh web --dump-config`
 2. 若从克隆仓库安装，确认 `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}` 三件套齐全。
-3. *（可选，仅在对应 OS 原生盘已执行 `npm install --legacy-peer-deps` 后）* 在 `packages/dsh-swarm` 运行 `npx vitest run test/unit.test.ts`（预期 `41/41` 全绿，含 4 项 Phase E 微内核永久架构门禁）。
+3. *（可选，仅在对应 OS 原生盘已执行 `npm install --legacy-peer-deps` 后）* 在 `packages/dsh-swarm` 运行 `npx vitest run test/unit.test.ts`（预期 `49/49` 全绿，含 4 项 Phase E 微内核门禁与 v5 WSL2/批合入单测）。
 4. 确认探测完成后无残留后台 `dsh`/`node`/`pwsh` 进程（探测时加 `--no-open`，结束后干净退出）。
 
 #### Step 5：AI 避坑铁律
@@ -216,7 +216,7 @@ bash scripts/dev-web-wsl.sh --dry-run --pass-deepseek-env --port 3200 --no-open
 
 ### 3. WSL2（`Ubuntu-24.04`）洁净隔离环境（已验证）
 
-WSL2 隔离运行时（`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`）已**完成真机验证**，锁定 Node.js `v24.24.0`、`pnpm@12.30.1` 与 `@deepseek-ai/dsh@0.3.0-rc.4`（Phase E 微内核原生 ext4 全量 `9/9` 测试套件、`133/133` 用例 `8.59s` 全绿，Windows `40.49s` 全绿；详见 [`env/wsl/README.zh.md`](env/wsl/README.zh.md)、[`docs/env-verification-report.zh.md`](docs/env-verification-report.zh.md) 与 [`docs/dsh-swarm-architecture.zh.md`](docs/dsh-swarm-architecture.zh.md) §0）：
+WSL2 隔离运行时（`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`）已**完成真机验证**，锁定 Node.js `v24.24.0`、`pnpm@12.30.1` 与 `@deepseek-ai/dsh@0.3.0-rc.4`（v5 默认 WSL2 原生 ext4 全量 `9/9` 测试套件、`142/142` 用例 `30.18s` 全绿；`defaultAgentEnv: 'auto'` 经零密钥 stdio 隧道 `wsl-llm-bridge` 自动将内置 `dsh` 工蜂路由至 `wsl:dsh` 并支持 `swarm({ action: 'land', name: 'all' })` 联合原子批合入；详见 [`env/wsl/README.zh.md`](env/wsl/README.zh.md)、[`docs/env-verification-report.zh.md`](docs/env-verification-report.zh.md) §6.5 与 [`docs/dsh-swarm-architecture.zh.md`](docs/dsh-swarm-architecture.zh.md) §0）：
 
 ```powershell
 # 1. 预检 WSL2 与初始化原生 ext4 隔离运行时（Node v24.24.0 + dsh 0.3.0-rc.4）
@@ -258,6 +258,21 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 # 随时卸载
 dsh plugin --profile web remove dsh-swarm
 ```
+
+---
+
+## 真机 A/B 基准成绩单（`muyusvip / deepseek-v4.1-flash`，v5）
+
+以下为隐藏测试集盲评的诚实并排实测数据（`defaultAgentEnv: 'auto'`、`externalAgentsEnabled: false`、`540s` 上限；`DeepSeek V4 Flash` 百万 Token 谷价/峰价：`$0.15/$0.003/$0.60`–`$0.30/$0.006/$1.20` = `¥1/¥0.02/¥4`–`¥2/¥0.04/¥8`；完整 CNY/USD 账单与 `v1–v5` 修掉的 6 个真机 Bug 见 [`docs/env-verification-report.zh.md`](docs/env-verification-report.zh.md) §6.5）：
+
+| 运行 | 分组 / 实际环境 | 隐藏盲评 | 耗时 | 总 Token（KV 命中） | 峰值 Ctx | 谷价 / 峰价 USD |
+|---|---|---:|---:|---:|---:|---:|
+| `bench1-a` | 单代理 `dsh`（`host`） | `32/32` (100%) | `70.81s` | `104,335` (`88.89%`) | `22,855` | `$0.00976` / `$0.01951` |
+| `bench1-b-v5` | Swarm（`4/4 wsl:dsh` + `land all`） | `32/32` (100%) | `540.03s` | `1,367,455` (`86.81%`) | `46,322` | `$0.06808` / `$0.13616` |
+| `bench2-a` | 单代理 `dsh`（`host`） | `23/24` (95.8%) | `156.19s` | `385,689` (`96.12%`) | `34,830` | `$0.01645` / `$0.03290` |
+| `bench2-b-v5` | Swarm（`3/3 wsl:dsh`，`540s` 截断） | `10/24` (完成 2/4) | `540.15s` | `1,009,212` (`90.19%`) | `49,147` | `$0.05025` / `$0.10049` |
+
+> **选型边界（客观评估）：** 对于单台快模型 1–3 分钟即可完成的小任务（`104–386k tok`），单代理更快且省约 `6–13×` Token。**`/handoff` Swarm** 的核心价值在于多模块工作树物理隔离、跨模块原子联合影子验证与回滚（`swarm({ action: 'land', name: 'all' })`）、长上下文抗污染、崩溃恢复以及异构外部 CLI 协作（`claude`、`codex`、`wsl:*`）。`bench1-b-v5` 中 `4/4` 工蜂经零密钥 `wsl-llm-bridge` 自动入驻 WSL2 ext4 并通过 `2s` `wsl-bash` 联合验证一次落盘 `+746 -16`（较 v1 **省 43.6% Token**）；`bench2-b-v5` 则受限于供应商 `71 tok/s` 慢速吐字在 `path-pager` 生成中途触发 `540s` 上限。
 
 ---
 

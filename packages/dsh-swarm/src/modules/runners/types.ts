@@ -4,8 +4,11 @@
  * @module dsh-swarm/modules/runners/types
  */
 
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-llm'
 import type {
   AgentEnv,
+  ModelRoute,
   ParsedAgentRuntime,
   ProviderTariff,
   WorkerRole,
@@ -24,6 +27,7 @@ export interface ParsedStreamEvent {
   readonly toolStart?: { readonly name: string; readonly targetSummary: string }
   readonly toolEnd?: { readonly name: string; readonly ok: boolean }
   readonly textDelta?: string
+  readonly finalText?: string
   readonly reasoningDelta?: string
   readonly usage?: {
     readonly inputTokens: number
@@ -60,6 +64,8 @@ export interface ExternalWorkerTurnInput {
   readonly signal?: AbortSignal
   readonly telemetry?: LiveTelemetryHub
   readonly providerPricing?: Readonly<Record<string, ProviderTariff>>
+  readonly llm?: Context['llm']
+  readonly route?: ModelRoute
   readonly onUsage?: (event: ExternalWorkerUsageEvent) => void
 }
 

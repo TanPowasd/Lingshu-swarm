@@ -378,6 +378,7 @@ var swarmStateViewSchema = z.object({
 // src/protocol/runtime.ts
 import { z as z2 } from "zod";
 var circuitBreakerStateSchema = z2.enum(["closed", "open", "half_open"]);
+var defaultAgentEnvSchema = z2.enum(["auto", "wsl", "host"]);
 var systemLoadPressureSchema = z2.enum(["normal", "elevated", "high", "critical"]);
 var triageInboxStageSchema = z2.union([z2.literal(1), z2.literal(2), z2.literal(3)]);
 var triageInboxKindSchema = z2.enum([
@@ -663,6 +664,7 @@ var DEFAULT_SWARM_CONFIG = Object.freeze({
   circuitBreakerCooldownMs: DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
   externalAgentsEnabled: true,
   wslEnabled: true,
+  defaultAgentEnv: "auto",
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
   minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB
@@ -792,6 +794,9 @@ function parseAgentRuntimeSpec(raw) {
   if (rest.startsWith("wsl:")) {
     env = "wsl";
     rest = rest.slice(4);
+  } else if (rest.startsWith("host:")) {
+    env = "host";
+    rest = rest.slice(5);
   }
   const prefix = env === "wsl" ? "wsl:" : "";
   if (rest === "dsh") {
@@ -1036,6 +1041,7 @@ export {
   ccSwitchProviderCandidateSchema,
   circuitBreakerStateSchema,
   computeSwarmSummaryView,
+  defaultAgentEnvSchema,
   externalAgentKindSchema,
   extractScreenshots,
   handoffModeSchema,

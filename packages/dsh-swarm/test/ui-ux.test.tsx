@@ -1919,4 +1919,78 @@ describe('5. Phase C Flagship UI: SSE Multiplexing, Telemetry, Launchpad, Approv
     expect(modalChipHtml).toContain('sw-runtime-chip')
     expect(modalChipHtml).toContain('Claude · WSL')
   })
+
+  it('5.9 verifies EnvDrawer default runtime card (WSL2 ext4 / pwsh 7) and HiveDagView active step pill geometry', () => {
+    const noopEnvReq = vi.fn() as unknown as Parameters<typeof EnvDrawer>[0]['request']
+
+    // 1) EnvDrawer `runtime` tab SSR renders default runtime card shell
+    const runtimeTabHtml = renderToStaticMarkup(
+      <EnvDrawer open sessionId="s-rt" request={noopEnvReq} defaultTab="runtime" onClose={() => {}} />,
+    )
+    expect(runtimeTabHtml).toContain('sw-drawer-card-runtime')
+    expect(runtimeTabHtml).toContain('当前生效默认底座')
+    expect(runtimeTabHtml).toContain('PowerShell 7 执行层')
+    expect(runtimeTabHtml).toContain('WSL2 ext4 隔离底座')
+
+    // Verify all resolved runtime labels & fallback badges exist in EnvDrawer source (non-SSR effect state)
+    const envDrawerSrc = readFileSync(resolve(PKG_ROOT, 'src/ui/EnvDrawer.tsx'), 'utf8')
+    expect(envDrawerSrc).toContain('默认底座：WSL2 ext4（自动优先）')
+    expect(envDrawerSrc).toContain('宿主机 pwsh 7')
+    expect(envDrawerSrc).toContain('默认底座：${hostName}')
+    expect(envDrawerSrc).toContain('自动回退')
+    expect(envDrawerSrc).toContain('手动固定')
+    expect(envDrawerSrc).toContain('sw-drawer-default-line')
+
+    // 2) HiveDagView active step pill (`.sw-hive-step-pill`) & verify variant (`sw-hive-step-pill-verify`)
+    const stepState = makeState({
+      status: 'active',
+      members: [
+        makeMember('coordinator', { role: 'coordinator', state: 'waiting', workspaceMode: 'inherit' }),
+        makeMember('w-math', { role: 'worker', state: 'working', workspaceMode: 'tree' }),
+        makeMember('w-ver', { role: 'worker', state: 'waiting', workspaceMode: 'tree' }),
+      ],
+    })
+    const stepTel = makeTelemetryFrame('s-rt', {
+      workers: {
+        'w-math': {
+          member: 'w-math',
+          phase: 'tool',
+          currentTool: 'bash',
+          targetSummary: 'node --test',
+          step: 12,
+          turnStartedAt: 1_766_000_000_000,
+          lastActivityAt: 1_766_000_005_000,
+          recentActions: [],
+          tokens: { input: 1000, cachedInput: 500, output: 100, reasoning: 0 },
+          oscillationCount: 0,
+        },
+      },
+      shadowVerify: {
+        member: 'w-ver',
+        phase: 'verifying',
+        command: 'node --test',
+        tailLines: [],
+      },
+    })
+    const hiveStepHtml = renderToStaticMarkup(
+      <HiveDagView
+        state={stepState}
+        liveTelemetry={stepTel.workers}
+        shadowVerify={stepTel.shadowVerify}
+        defaultView="hive"
+      />,
+    )
+    expect(hiveStepHtml).toContain('sw-hive-step-pill')
+    expect(hiveStepHtml).toContain('12步')
+    expect(hiveStepHtml).toContain('sw-hive-step-pill-verify')
+    expect(hiveStepHtml).toContain('验证中')
+    expect(hiveStepHtml).toContain('height="11.5"')
+    expect(hiveStepHtml).toContain('rx="5.75"')
+
+    // Pill must be styled via CSS classes (opaque color-mix backing), not inline fill/stroke overrides
+    const hiveCss = readFileSync(resolve(PKG_ROOT, 'src/ui/hive.css'), 'utf8')
+    expect(hiveCss).toContain('.sw-hive-step-pill rect')
+    expect(hiveCss).toContain('.sw-hive-step-pill-verify')
+    expect(hiveCss).toContain('color-mix(in srgb, var(--sw-telemetry) 15%, var(--sw-bg-card))')
+  })
 })

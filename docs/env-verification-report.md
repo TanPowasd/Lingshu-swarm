@@ -2,7 +2,7 @@
 
 - **Project:** `Lingshu-swarm` (`dsh-swarm` `/handoff` kernel for `@deepseek-ai/dsh`)
 - **Workspace:** `f:\Code\Ai产物\Lingshu-swarm`
-- **Verification Date (UTC):** `2026-12-19` (Windows Phase 1) · `2026-12-20` (WSL2 Live) · `2026-12-21` (Phase D `129/129`) · `2026-12-22` (Phase E Microkernel `133/133` Dual-Platform Gate)
+- **Verification Date (UTC):** `2026-12-19` (Windows Phase 1) · `2026-12-20` (WSL2 Live) · `2026-12-21` (Phase D `129/129`) · `2026-12-22` (Phase E `133/133` + v5 Live `muyusvip` A/B & `142/142`)
 - **Overall Phase 1 Gate Verdict:** **PASS** (`100%` live Windows verification + `100%` live WSL2 `Ubuntu-24.04` verification + `100%` SDK source-code audit; `0` deferred items)
 
 ---
@@ -208,3 +208,34 @@ All findings below were flagged during review (`#15`) and fixed/re-verified by `
 - **Windows Verification (`task-498` + `task-540` + `task-557`):** All `6` `scripts/*.ps1` PS 5.1 AST `0` errors; `env\win\pwsh\pwsh.exe` `7.4.22` (`sha256=f67f49885445a14d639383704efdfa6fd1820edbc113f4024160633a87bdabaf`); `dsh-win.ps1 --profile web --dump-config` (`LINGSHU_REQUIRE_PWSH7=1`) `exit=0` (`1,437` lines, `HAS_PWSH_SANDBOX=3`, `HAS_DSH_SWARM=1`). Initial 9-way parallel run (`task-498`) saw 2 transient load flakes (`Journey 1` `26.16s > 25s` timeout; `Scenario 2` `coordMentions` `2` vs `1` without a `verifierPostedDone` guard). Solo re-runs (`task-540`: `prompt-eval` `11.66s`, `handoff-journeys` `29.40s` / `Journey 1` `7.18s`) and the clean single-pass retry (`task-557`) passed **`9/9` suites, `133/133` tests in `40.49s` (`exit=0`)** incl. live Edge+Playwright (`39.53s`) and `4` Phase E permanent microkernel gates.
 - **WSL2 ext4 Verification (`task-552`, `Ubuntu-24.04` `/home/tanpowasd/.lingshu-swarm-clean/ext4-repo`):** **`9/9` suites, `133/133` tests PASS in `8.59s` (`exit=0`)** (`ui-ux` `237ms`, `unit` `716ms`, `llmnotbook-compat` `970ms`, `prompt-eval` `1,027ms`, `security-fault` `1,168ms`, `stress` `1,359ms`, `handoff-journeys` `2,083ms`, `e2e-web` `2,999ms`, `integration` `7,272ms`). Live `scripts/dev-web-wsl.sh` SSE probe: `authStatus: 303`, `getRoot: 200`, `plugins/??dsh-swarm/client.js&rev=45ca603a1129` `200` (`670,051 B`, `hasLoader: true`), unauth RPC/artifact/SSE `401`, auth SSE `200 text/event-stream; charset=utf-8` (`"v":1`), `AFTER_SIGTERM_CODE=000`, `WEB_STDERR_BYTES=0`.
 - **Isolation & Teardown:** Windows `C:\Users\TanPowasd\.dsh` (`2026-12-18T12:54:30.0659232Z`, `52`) & `C:\Users\TanPowasd\.agents` (`2026-12-13T06:13:45.5401746Z`, `2`) untouched; WSL `~/.dsh` & `~/.agents` `ABSENT`; `0` lingering processes on both Windows and WSL2. Architecture overview in [`docs/dsh-swarm-architecture.md`](dsh-swarm-architecture.md) §0.
+
+### 6.5 v5 Default-WSL2 `muyusvip / deepseek-v4.1-flash` Live A/B Benchmark (`2026-12-22`, `142/142` Tests)
+
+- **v5 Bit-for-Bit Bundle Parity (`WIN == WSL2 ext4`) & Regression Gate:**
+  - `lib/client.js`: `673,024 B` | `sha256=e9c5b46b35b872114852a48f87e071ff1f9e0bcd110d47309de3c4610b5df404`
+  - `lib/index.js`: `754,806 B` | `sha256=4130484ffe5d2068d3d3a04d46490f278cf024062390187f6b21cc9bc96a319f`
+  - `lib/protocol.js`: `37,942 B` | `sha256=81edde499c6d3c16d8f4b6bdc09ca7e558244c0168a0692609518a0192df8261`
+  - WSL2 ext4 (`--no-file-parallelism`): **`9/9` suites, `142/142` tests PASS (`30.18s`)**. Windows: `test/unit.test.ts` **`49/49` PASS** (`25.95s`, `waitForInitialWslProbe` `6,423ms -> 130ms`), `test/integration.test.ts` **`13/13` PASS**.
+- **Side-by-Side Live A/B Scorecard** (`externalAgentsEnabled: false`, `defaultAgentEnv: 'auto'`, `540s` cap; `DeepSeek V4 Flash` per-1M pricing: valley `$0.15 / $0.003 / $0.60` = `¥1 / ¥0.02 / ¥4`, peak `$0.30 / $0.006 / $1.20` = `¥2 / ¥0.04 / ¥8`, `1 USD = 7.2 CNY`; `reasoning` folded into `output`, `cacheWrite = 0`):
+
+| Run | Arm / Actual Env | Hidden Grade | Wall (`boot`/`total`, UI `tok/s`) | Turns / Reqs | `input` / `cacheRead` / `output` / `total` | KV Hit | Peak Ctx | Valley USD (`¥@7.2` / `¥直`) | Peak USD (`¥@7.2` / `¥直`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bench1-a` | Single `dsh` (`host`) | **32/32** (100%) | **70.81s** (`0` / `71.59s`) | 1 / 6 | `10,108` / `80,896` / `13,331` / **`104,335`** | 88.89% | 22,855 | `$0.00976` (`¥0.0703` / `¥0.0650`) | `$0.01951` (`¥0.1405` / `¥0.1301`) |
+| `bench1-b-v5` | Swarm (**`4/4 wsl:dsh`** + `land all` + `verifier`) | **32/32** (100%, `+746 -16`) | 540.03s (`2.21s` / `565.35s`, `213 tok/s`) | 11 / 59 | `171,854` / `1,130,752` / `64,849` / **`1,367,455`** | 86.81% | 46,322 | `$0.06808` (`¥0.4902` / `¥0.4539`) | `$0.13616` (`¥0.9803` / `¥0.9077`) |
+| `bench2-a` | Single `dsh` (`host`) | **23/24** (95.8%, missed `B1.1`) | **156.19s** (`0` / `157.09s`) | 1 / 15 | `14,107` / `349,440` / `22,142` / **`385,689`** | 96.12% | 34,830 | `$0.01645` (`¥0.1184` / `¥0.1097`) | `$0.03290` (`¥0.2369` / `¥0.2193`) |
+| `bench2-b-v5` | Swarm (**`3/3 wsl:dsh`**, `2/4` done, `540s` cap) | **10/24** (starter, `path-pager` in flight) | 540.15s (`2.29s` / `562.80s`, `71 tok/s`) | 7 / 39 | `93,489` / `859,648` / `56,075` / **`1,009,212`** | 90.19% | 49,147 | `$0.05025` (`¥0.3618` / `¥0.3350`) | `$0.10049` (`¥0.7236` / `¥0.6700`) |
+
+- **Totals:** `v5` pair subtotal = `2,376,667 tok` (`88.24%` KV), valley `$0.11833` (`¥0.8520` @7.2 / `¥0.7889`直), peak `$0.23665` (`¥1.7039` @7.2 / `¥1.5777`直). Cumulative all `10` DSH runs (`v1–v5` + Baseline A, excl. `bench1-b-v3` stray `codex` call) = `13,331,944 tok` (`87.06%` KV), valley `$0.74217` (`¥5.3437` @7.2 / `¥4.9480`直), peak `$1.48436` (`¥10.6874` @7.2 / `¥9.8957`直).
+- **Live Capabilities Proven (`bench1-b-v5`):** `7/7` workers auto-routed to native WSL2 ext4 via zero-secret `wsl-llm-bridge`; coordinator executed `swarm({ action: "land", name: "all" })` with green banner `联合影子验证通过 (wsl-bash, [lexer-worker, parser-worker, evaluator-worker, formatter-worker], 2s)`, landing `src/{evaluator,formatter,lexer,parser}.mjs` (`+746 -16`), **`32/32` PASS**, **-43.6% tokens** vs `bench1-b` v1 (`2.42M -> 1.37M`); `bench2-b-v5` verified clean zero-token `swarm_wait` parking (`93.2%` KV hit), watchdog wakeup (`唤醒 1`), and header excluding active `working` worker from `待合入`.
+- **Honest Trade-Offs & Current Limitations:**
+  1. On small tasks solvable by a single fast model (`71–156s`, `104–386k tok`, `$0.010–$0.016`), Swarm adds `~6–13×` token overhead. Swarm's real ROI lies in large multi-module isolation, atomic cross-module shadow verification + rollback, long-context anti-pollution, crash recovery, and heterogeneous CLI delegation.
+  2. In `bench1-b-v5`, the `inherit` `verifier` ran on Windows `host` with `cua_run_code` instead of `read`/`bash`/`pwsh`, hitting the `540s` cap during its 6–7th step (non-blocking polish item).
+  3. In `bench2-b-v5`, `wallet-cache` & `config-stream` finished on WSL2 ext4 while `path-pager` (`16,976` out tok) was still generating at `71 tok/s` provider throughput when the `540s` cap fired before `land("all")`.
+- **6 Real Production Bugs Caught & Fixed Across `v1–v5`:**
+  1. Single-slice `shadow-verify` cross-module deadlock -> `verifyAndLandBatch` + `swarm({ action: 'land', name: 'all' })`.
+  2. `env-probes` head-of-line blocking -> decoupled retryable single-flight `waitForInitialWslProbe` (`6,423ms -> 130ms`, `49x`).
+  3. `read_board` `since` / `nextSince` cursor boundary & empty-read `swarm_wait` safety.
+  4. `prepareWslProbe` before initial coordinator prompt assembly.
+  5. `agent: 'dsh'` bypassing `auto -> wsl:dsh` (added explicit `host:dsh` override).
+  6. `orchestrator/lifecycle.ts:121` falsely blocking built-in `wsl:dsh` when `externalAgentsEnabled: false`.
+- **v5 Isolation & Cleanup:** `C:\Users\TanPowasd\.dsh` (`2026-12-18T12:54:30.0659232Z`, `52`) & `.agents` (`2026-12-13T06:13:45.5401746Z`, `2`) untouched; WSL `wt`/`wt-repos`/`tmp` `0`, `sessions`/`~/.dsh`/`~/.agents` `ABSENT`, `0` lingering processes on both OSes. *(Note: `C:\Users\TanPowasd\.codex` updated at `14:13:06Z` from unrelated background host activity; `v4`/`v5` had zero `codex` calls.)*

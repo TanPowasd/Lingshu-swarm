@@ -31,6 +31,9 @@ import {
 export const circuitBreakerStateSchema = z.enum(['closed', 'open', 'half_open'])
 export type CircuitBreakerState = z.infer<typeof circuitBreakerStateSchema>
 
+export const defaultAgentEnvSchema = z.enum(['auto', 'wsl', 'host'])
+export type DefaultAgentEnv = z.infer<typeof defaultAgentEnvSchema>
+
 export const systemLoadPressureSchema = z.enum(['normal', 'elevated', 'high', 'critical'])
 export type SystemLoadPressure = z.infer<typeof systemLoadPressureSchema>
 
@@ -419,6 +422,14 @@ export interface DshSwarmConfig {
   externalAgentsEnabled: boolean
   /** Enable built-in isolated WSL2 ext4 worktree bridge & `wsl:*` runtimes on Windows (default `true`). */
   wslEnabled: boolean
+  /**
+   * Default execution environment on Windows when `agent` is omitted:
+   * - `'auto'` (default): prefer WSL2 ext4 (`wsl:dsh` + `wsl-bash` shadow verify) when ready,
+   *   and seamlessly fall back to Windows host + portable `pwsh 7` otherwise.
+   * - `'wsl'`: prefer WSL2 strictly (records an explicit fallback warning when WSL2 is unavailable).
+   * - `'host'`: force host runtime (`pwsh 7` on Windows) unless caller explicitly passes `agent: 'wsl:*'`.
+   */
+  defaultAgentEnv?: DefaultAgentEnv
   /** Default WSL2 distro name for built-in isolated ext4 execution (default `'Ubuntu-24.04'`). */
   wslDistro: string
   /** Optional explicit path to portable/installed PowerShell 7 (`pwsh.exe`). */
@@ -429,7 +440,7 @@ export interface DshSwarmConfig {
   minFreeMemMb: number
 }
 
-export const DEFAULT_SWARM_CONFIG: Readonly<DshSwarmConfig> = Object.freeze({
+export const DEFAULT_SWARM_CONFIG: Readonly<DshSwarmConfig & { readonly defaultAgentEnv: DefaultAgentEnv }> = Object.freeze({
   maxActiveWorkers: 4,
   defaultWorkspace: 'tree',
   watchdogIntervalMs: 30_000,
@@ -451,6 +462,7 @@ export const DEFAULT_SWARM_CONFIG: Readonly<DshSwarmConfig> = Object.freeze({
   circuitBreakerCooldownMs: DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
   externalAgentsEnabled: true,
   wslEnabled: true,
+  defaultAgentEnv: 'auto',
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
   minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB,

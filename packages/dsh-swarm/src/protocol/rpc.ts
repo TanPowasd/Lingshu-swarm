@@ -6,6 +6,7 @@
  */
 
 import type {
+  AgentEnv,
   ApprovalDecision,
   BoardMessage,
   ModelRoute,
@@ -17,6 +18,7 @@ import type {
 import type {
   AgentRuntimeInfo,
   CcSwitchImportResult,
+  DefaultAgentEnv,
   LiveTelemetryFrame,
   ProviderLedgerEntry,
   PwshEnvironmentStatus,
@@ -121,6 +123,8 @@ export interface EnvironmentStatusReply {
   readonly systemLoad: SystemLoadSnapshot | null
   readonly modelAllowlist: readonly string[]
   readonly externalAgentsEnabled: boolean
+  readonly defaultAgentEnv?: DefaultAgentEnv
+  readonly effectiveDefaultEnv?: AgentEnv
 }
 
 export interface ApplyRoutingPresetReply {

@@ -7,24 +7,32 @@
 
 import { createServiceToken, type SwarmModule } from '../../kernel/index.js'
 import { scrubVerifyEnv } from '../proc/index.js'
+import { verifyAndLandBatch, type VerifyAndLandBatchParams } from './batch.js'
 import { detectShadowVerifyCommand } from './detect.js'
 import { cleanupShadowTree, resolveShadowTreePath, verifyAndLand, type VerifyAndLandParams } from './queue.js'
 
 export { scrubVerifyEnv }
 export { detectShadowVerifyCommand } from './detect.js'
 export {
+  isCommandWslCompatible,
   resolveShadowTreePath,
   cleanupShadowTree,
   verifyAndLand,
   type ShadowTelemetrySink,
   type VerifyAndLandParams,
 } from './queue.js'
+export {
+  verifyAndLandBatch,
+  type VerifyAndLandBatchParams,
+  type VerifyAndLandBatchResult,
+} from './batch.js'
 
 export interface ShadowVerifyService {
   readonly detectShadowVerifyCommand: typeof detectShadowVerifyCommand
   readonly resolveShadowTreePath: typeof resolveShadowTreePath
   readonly cleanupShadowTree: typeof cleanupShadowTree
   readonly verifyAndLand: typeof verifyAndLand
+  readonly verifyAndLandBatch: typeof verifyAndLandBatch
 }
 
 export const SHADOW_VERIFY_TOKEN = createServiceToken<ShadowVerifyService>('swarm.shadowVerify')
@@ -42,6 +50,8 @@ export function createShadowVerifyModule(): SwarmModule {
         cleanupShadowTree,
         verifyAndLand: (params: VerifyAndLandParams) =>
           verifyAndLand({ ...params, events: params.events ?? kctx.events }),
+        verifyAndLandBatch: (params: VerifyAndLandBatchParams) =>
+          verifyAndLandBatch({ ...params, events: params.events ?? kctx.events }),
       })
     },
   }

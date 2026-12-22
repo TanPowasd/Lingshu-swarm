@@ -164,6 +164,7 @@ export function createApiAdaptersModule(options: ApiAdaptersModuleOptions = {}):
         store,
         router,
         startNewHandoff: lifecycle.startNewHandoff,
+        prepareWslProbe: lifecycle.prepareWslProbe,
         pauseHandoff: lifecycle.pauseHandoff,
         resumeHandoff: lifecycle.resumeHandoff,
         cancelHandoff: lifecycle.cancelHandoff,

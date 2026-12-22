@@ -21,6 +21,10 @@ export const DEFAULT_MODEL_TARIFFS: ReadonlyArray<{ readonly pattern: RegExp; re
     tariff: { inputPerMillionUsd: 0.55, cachedInputPerMillionUsd: 0.14, outputPerMillionUsd: 2.19 },
   },
   {
+    pattern: /deepseek-v4(?:\.\d+)?-flash/i,
+    tariff: { inputPerMillionUsd: 0.15, cachedInputPerMillionUsd: 0.003, outputPerMillionUsd: 0.6 },
+  },
+  {
     pattern: /deepseek/i,
     tariff: { inputPerMillionUsd: 0.28, cachedInputPerMillionUsd: 0.028, outputPerMillionUsd: 0.42 },
   },

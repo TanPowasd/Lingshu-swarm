@@ -1,5 +1,5 @@
 // src/adapter/index.ts
-import { brandString as brandString9 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString10 } from "@deepseek-ai/dsh-brand";
 
 // src/kernel/types.ts
 function moduleScopeId(moduleId) {
@@ -1498,6 +1498,7 @@ var swarmStateViewSchema = z.object({
 // src/protocol/runtime.ts
 import { z as z2 } from "zod";
 var circuitBreakerStateSchema = z2.enum(["closed", "open", "half_open"]);
+var defaultAgentEnvSchema = z2.enum(["auto", "wsl", "host"]);
 var systemLoadPressureSchema = z2.enum(["normal", "elevated", "high", "critical"]);
 var triageInboxStageSchema = z2.union([z2.literal(1), z2.literal(2), z2.literal(3)]);
 var triageInboxKindSchema = z2.enum([
@@ -1783,6 +1784,7 @@ var DEFAULT_SWARM_CONFIG = Object.freeze({
   circuitBreakerCooldownMs: DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
   externalAgentsEnabled: true,
   wslEnabled: true,
+  defaultAgentEnv: "auto",
   wslDistro: DEFAULT_WSL_DISTRO,
   requirePwsh7: true,
   minFreeMemMb: DEFAULT_MIN_FREE_MEM_MB
@@ -1912,6 +1914,9 @@ function parseAgentRuntimeSpec(raw) {
   if (rest.startsWith("wsl:")) {
     env = "wsl";
     rest = rest.slice(4);
+  } else if (rest.startsWith("host:")) {
+    env = "host";
+    rest = rest.slice(5);
   }
   const prefix = env === "wsl" ? "wsl:" : "";
   if (rest === "dsh") {
@@ -4122,7 +4127,7 @@ function buildWslInvocation(distro, args, options) {
   if (options?.cwd) prefix.push("--cd", options.cwd);
   return {
     executable: WSL_EXECUTABLE,
-    args: [...prefix, "--", ...args]
+    args: [...prefix, "--exec", ...args]
   };
 }
 function runWslBash(distro, script, args = [], options) {
@@ -4138,10 +4143,10 @@ function runWslBash(distro, script, args = [], options) {
       stdinPayload = hasBinaryInput ? options.input : void 0;
     } else if (hasBinaryInput) {
       const b64 = Buffer.from(script, "utf8").toString("base64");
-      cmdArgs = ["-d", safe, "--", "bash", "-c", `source <(printf %s ${b64} | base64 -d)`, "dsh-wsl-bridge", ...args];
+      cmdArgs = ["-d", safe, "--exec", "bash", "-c", `source <(printf %s ${b64} | base64 -d)`, "dsh-wsl-bridge", ...args];
       stdinPayload = options.input;
     } else {
-      cmdArgs = ["-d", safe, "--", "bash", "-s", "--", ...args];
+      cmdArgs = ["-d", safe, "--exec", "bash", "-s", "--", ...args];
       stdinPayload = Buffer.from(script, "utf8");
     }
     const child = spawn(file, cmdArgs, {
@@ -4544,15 +4549,18 @@ async function execDualEngineCommand(options) {
         error: msg
       };
     }
+    const wslNodePathBootstrap = 'clean="${LINGSHU_WSL_CLEAN_ROOT:-$HOME/.lingshu-swarm-clean}"; [ -d "$clean/node/bin" ] && export PATH="$clean/node/bin:$PATH"';
     if (process.platform === "linux") {
       file = "bash";
-      args = ["-lc", options.command];
+      args = ["-lc", `${wslNodePathBootstrap}
+${options.command}`];
       detached = true;
     } else {
       const inv = buildWslInvocation(distro, ["bash", "-l", "-s"], { cwd: windowsPathToWslPath(options.cwd) });
       file = inv.executable;
       args = inv.args;
-      wslStdinScript = `${options.command}
+      wslStdinScript = `${wslNodePathBootstrap}
+${options.command}
 `;
       spawnCwd = void 0;
     }
@@ -4828,6 +4836,10 @@ var DEFAULT_MODEL_TARIFFS = [
   {
     pattern: /deepseek.*(?:reasoner|r1)/i,
     tariff: { inputPerMillionUsd: 0.55, cachedInputPerMillionUsd: 0.14, outputPerMillionUsd: 2.19 }
+  },
+  {
+    pattern: /deepseek-v4(?:\.\d+)?-flash/i,
+    tariff: { inputPerMillionUsd: 0.15, cachedInputPerMillionUsd: 3e-3, outputPerMillionUsd: 0.6 }
   },
   {
     pattern: /deepseek/i,
@@ -5842,7 +5854,7 @@ function createRouterModule(options = {}) {
 }
 
 // src/modules/runners/cli-runner.ts
-import { spawn as spawn4 } from "node:child_process";
+import { spawn as spawn5 } from "node:child_process";
 
 // src/modules/runners/acp-runner.ts
 import { spawn as spawn3 } from "node:child_process";
@@ -6007,7 +6019,18 @@ function buildCliCommand(rawSpec, options) {
       break;
     case "dsh":
       innerExecutable = "dsh";
-      innerArgs = useWsl ? ["headless", ...options.resumeId ? ["--session", options.resumeId] : [], options.prompt] : [options.prompt];
+      innerArgs = useWsl ? [
+        "--profile",
+        "headless",
+        "--json",
+        "--permission-mode",
+        options.readOnly ? "read-only" : "workspace-write",
+        "--approval-policy",
+        "never",
+        ...options.resumeId ? ["--session-id", options.resumeId] : [],
+        "--",
+        options.prompt
+      ] : [options.prompt];
       break;
   }
   if (useWsl) {
@@ -6123,6 +6146,66 @@ function parseCliStreamEvent(kind, rawLine) {
         externalSessionId,
         error: typeof errObj?.message === "string" ? errObj.message : String(obj.message ?? "codex failed"),
         finished: true
+      };
+    }
+  }
+  if (kind === "dsh") {
+    if (type === "session") return externalSessionId !== void 0 ? { externalSessionId } : null;
+    if (type === "status") {
+      const phase = String(obj.phase ?? "").toLowerCase();
+      if (phase === "step_end") {
+        const usageObj = asJsonRecord(obj.usage);
+        const inputTokens = readNum(usageObj?.inputTokens ?? usageObj?.input_tokens);
+        const outputTokens = readNum(usageObj?.outputTokens ?? usageObj?.output_tokens);
+        if (usageObj !== void 0 && inputTokens !== void 0 && outputTokens !== void 0) {
+          const cacheReadTokens = readNum(usageObj.cacheReadTokens ?? usageObj.cache_read_input_tokens);
+          const reasoningTokens = readNum(usageObj.reasoningTokens ?? usageObj.reasoning_tokens);
+          return {
+            externalSessionId,
+            usage: {
+              inputTokens,
+              outputTokens,
+              ...cacheReadTokens !== void 0 ? { cacheReadTokens } : {},
+              ...reasoningTokens !== void 0 ? { reasoningTokens } : {}
+            }
+          };
+        }
+      }
+      return externalSessionId !== void 0 ? { externalSessionId } : null;
+    }
+    if (type === "thinking") {
+      return typeof obj.text === "string" ? { externalSessionId, reasoningDelta: obj.text } : null;
+    }
+    if (type === "text") {
+      return typeof obj.text === "string" ? { externalSessionId, textDelta: obj.text } : null;
+    }
+    if (type === "tool_call") {
+      const name2 = String(obj.tool ?? obj.tool_name ?? obj.name ?? "tool");
+      const target = extractTargetFromInput(asJsonRecord(obj.input ?? obj.parameters ?? obj.arguments));
+      return { externalSessionId, toolStart: { name: name2, targetSummary: target } };
+    }
+    if (type === "tool_result") {
+      const ok = obj.status !== "error" && obj.is_error !== true && obj.error === void 0;
+      return { externalSessionId, toolEnd: { name: "tool", ok } };
+    }
+    if (type === "final") {
+      const reasonObj = asJsonRecord(obj.reason);
+      const reasonKind = String(reasonObj?.kind ?? "").toLowerCase();
+      const errObj = asJsonRecord(reasonObj?.error);
+      const isErr = reasonKind === "error" || reasonKind === "aborted";
+      const finalText = typeof obj.text === "string" && obj.text.length > 0 ? obj.text : void 0;
+      return {
+        externalSessionId,
+        ...finalText !== void 0 ? { finalText } : {},
+        finished: true,
+        ...isErr ? { error: typeof errObj?.message === "string" ? errObj.message : `dsh headless ${reasonKind}` } : {}
+      };
+    }
+    if (type === "error") {
+      return {
+        externalSessionId,
+        finished: true,
+        error: typeof obj.message === "string" ? obj.message : "dsh headless error"
       };
     }
   }
@@ -6446,6 +6529,10 @@ function runAcpTurn(params) {
   });
 }
 
+// src/modules/runners/wsl-llm-bridge.ts
+import { spawn as spawn4 } from "node:child_process";
+import { randomBytes as randomBytes3 } from "node:crypto";
+
 // src/modules/runners/types.ts
 function formatRuntimeEnvLabel(env) {
   return env === "wsl" ? "WSL2 ext4" : "宿主机";
@@ -6457,9 +6544,518 @@ function computeUsageCostUsd(usage, tariff) {
   return (usage.inputTokens * tariff.inputPerMillionUsd + cached * tariff.cachedInputPerMillionUsd + usage.outputTokens * tariff.outputPerMillionUsd + reasoning * (tariff.reasoningPerMillionUsd ?? 0)) / 1e6;
 }
 
+// src/modules/runners/wsl-llm-wire.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+import { brandString as brandString2 } from "@deepseek-ai/dsh-brand";
+import {
+  createAssistantMessage,
+  createToolResultMessage,
+  createUserMessage
+} from "@deepseek-ai/dsh-llm";
+function createOpenAiSseState(model, includeUsage = true) {
+  return {
+    id: `chatcmpl-${randomBytes2(8).toString("hex")}`,
+    model,
+    created: Math.floor(Date.now() / 1e3),
+    includeUsage,
+    sentRole: false,
+    toolIndices: /* @__PURE__ */ new Map(),
+    sentToolNames: /* @__PURE__ */ new Set(),
+    nextToolIndex: 0
+  };
+}
+function toOpenAiWireUsage(usage) {
+  const cached = usage.cacheReadTokens ?? 0;
+  const cacheWrite = usage.cacheWriteTokens ?? 0;
+  const promptTokens = usage.inputTokens + cached + cacheWrite;
+  const completionTokens = usage.outputTokens;
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: usage.totalTokens ?? promptTokens + completionTokens,
+    ...cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {},
+    ...usage.reasoningTokens !== void 0 && usage.reasoningTokens > 0 ? { completion_tokens_details: { reasoning_tokens: usage.reasoningTokens } } : {}
+  };
+}
+function extractOpenAiContentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const entry of content) {
+    const obj = asJsonRecord(entry);
+    if (obj?.type === "text" && typeof obj.text === "string") parts.push(obj.text);
+  }
+  return parts.join("");
+}
+function convertOpenAiChatBodyToGenerateOptions(body, route, signal) {
+  const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+  const systemParts = [];
+  const messages = [];
+  for (const item of rawMessages) {
+    const msg = asJsonRecord(item);
+    if (!msg) continue;
+    const role = String(msg.role ?? "");
+    const text = extractOpenAiContentText(msg.content);
+    if (role === "system" || role === "developer") {
+      if (text.length > 0) systemParts.push(text);
+    } else if (role === "user") {
+      messages.push(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
+    } else if (role === "assistant") {
+      const blocks = [];
+      if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
+        blocks.push({ type: "reasoning", text: msg.reasoning_content });
+      }
+      if (text.length > 0) blocks.push({ type: "text", text });
+      const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      for (const call of rawCalls) {
+        const tc = asJsonRecord(call);
+        const fn = asJsonRecord(tc?.function);
+        if (!tc || !fn || typeof fn.name !== "string") continue;
+        const argsStr = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+        blocks.push({
+          type: "tool-call",
+          id: brandString2(typeof tc.id === "string" ? tc.id : `call_${randomBytes2(6).toString("hex")}`),
+          name: fn.name,
+          arguments: argsStr
+        });
+      }
+      if (blocks.length > 0) {
+        messages.push(createAssistantMessage({ content: blocks, source: { provider: route.provider, model: route.model } }));
+      }
+    } else if (role === "tool" && typeof msg.tool_call_id === "string") {
+      messages.push(createToolResultMessage({
+        callId: brandString2(msg.tool_call_id),
+        content: [{ type: "text", text }],
+        isError: msg.is_error === true
+      }));
+    }
+  }
+  const tools = [];
+  if (Array.isArray(body.tools)) {
+    for (const rawTool of body.tools) {
+      const t = asJsonRecord(rawTool);
+      const fn = asJsonRecord(t?.function);
+      if (!fn || typeof fn.name !== "string") continue;
+      tools.push({
+        name: fn.name,
+        description: typeof fn.description === "string" ? fn.description : "",
+        parameters: asJsonRecord(fn.parameters) ?? { type: "object", properties: {} }
+      });
+    }
+  }
+  const rawTemp = typeof body.temperature === "number" && Number.isFinite(body.temperature) ? body.temperature : void 0;
+  const rawMax = typeof body.max_completion_tokens === "number" && body.max_completion_tokens > 0 ? Math.trunc(body.max_completion_tokens) : typeof body.max_tokens === "number" && body.max_tokens > 0 ? Math.trunc(body.max_tokens) : void 0;
+  const stop = typeof body.stop === "string" ? [body.stop] : Array.isArray(body.stop) ? body.stop.filter((s) => typeof s === "string") : void 0;
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...route.reasoningEffort ? { reasoningEffort: brandString2(route.reasoningEffort) } : {},
+    messages,
+    ...systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {},
+    ...tools.length > 0 ? { tools } : {},
+    ...rawTemp !== void 0 ? { temperature: rawTemp } : {},
+    ...rawMax !== void 0 ? { maxTokens: rawMax } : {},
+    ...stop !== void 0 && stop.length > 0 ? { stop } : {},
+    ...signal !== void 0 ? { signal } : {}
+  };
+}
+function streamChunkToOpenAiSseEvents(chunk, state) {
+  const mk = (choices, usage) => `data: ${JSON.stringify({ id: state.id, object: "chat.completion.chunk", created: state.created, model: state.model, choices, ...usage ? { usage } : {} })}
+
+`;
+  const roleField = () => {
+    if (state.sentRole) return {};
+    state.sentRole = true;
+    return { role: "assistant" };
+  };
+  if (chunk.type === "text-delta") {
+    return { events: chunk.text.length > 0 ? [mk([{ index: 0, delta: { ...roleField(), content: chunk.text }, finish_reason: null }])] : [] };
+  }
+  if (chunk.type === "reasoning-delta") {
+    return { events: chunk.text.length > 0 ? [mk([{ index: 0, delta: { ...roleField(), reasoning_content: chunk.text }, finish_reason: null }])] : [] };
+  }
+  if (chunk.type === "tool-call-delta") {
+    let idx = state.toolIndices.get(chunk.index);
+    const isNew = idx === void 0;
+    if (idx === void 0) {
+      idx = state.nextToolIndex++;
+      state.toolIndices.set(chunk.index, idx);
+    }
+    const emitName = chunk.name !== void 0 && chunk.name.length > 0 && !state.sentToolNames.has(chunk.index);
+    if (emitName) state.sentToolNames.add(chunk.index);
+    const call = {
+      index: idx,
+      ...isNew ? { id: String(chunk.id), type: "function" } : {},
+      function: { ...emitName ? { name: chunk.name } : {}, arguments: chunk.argumentsDelta }
+    };
+    return { events: [mk([{ index: 0, delta: { ...roleField(), tool_calls: [call] }, finish_reason: null }])] };
+  }
+  if (chunk.type === "block-end" && chunk.block.type === "tool-call") {
+    if (state.toolIndices.has(chunk.index)) return { events: [] };
+    const idx = state.nextToolIndex++;
+    state.toolIndices.set(chunk.index, idx);
+    state.sentToolNames.add(chunk.index);
+    const call = {
+      index: idx,
+      id: String(chunk.block.id),
+      type: "function",
+      function: { name: chunk.block.name, arguments: chunk.block.arguments }
+    };
+    return { events: [mk([{ index: 0, delta: { ...roleField(), tool_calls: [call] }, finish_reason: null }])] };
+  }
+  if (chunk.type === "usage") {
+    state.lastUsage = toOpenAiWireUsage(chunk.usage);
+    return { events: [] };
+  }
+  if (chunk.type === "finish") {
+    if (chunk.reason.kind === "error" || chunk.reason.kind === "aborted") {
+      return { events: [], error: chunk.reason.failure.message, done: true };
+    }
+    const finishReason = chunk.reason.kind === "tool-calls" ? "tool_calls" : chunk.reason.kind === "max-tokens" ? "length" : "stop";
+    const events = [mk([{ index: 0, delta: {}, finish_reason: finishReason }])];
+    if (state.includeUsage && state.lastUsage !== void 0) events.push(mk([], state.lastUsage));
+    events.push("data: [DONE]\n\n");
+    return { events, done: true };
+  }
+  return { events: [] };
+}
+function buildWslBridgeProxySource() {
+  return [
+    'const http=require("node:http"),fs=require("node:fs"),os=require("node:os"),path=require("node:path"),crypto=require("node:crypto"),cp=require("node:child_process");',
+    "try{if(process.env.LINGSHU_WSL_PROXY_FILE)fs.unlinkSync(process.env.LINGSHU_WSL_PROXY_FILE)}catch{}",
+    'const emit=(m)=>process.stdout.write(JSON.stringify(m)+"\\n");',
+    'const pending=new Map();let reqSeq=0,server=null,dsh=null,patchPath="",nonce="",cleaned=false,exiting=false,inBuf="";',
+    "const cleanPatch=()=>{if(cleaned||!patchPath)return;cleaned=true;try{fs.unlinkSync(patchPath)}catch{}};",
+    'const shutdown=(code)=>{if(exiting)return;exiting=true;cleanPatch();try{server?.close()}catch{}for(const r of pending.values()){try{r.end()}catch{}}pending.clear();process.exitCode=code;try{process.stdin.destroy()}catch{}const done=()=>process.exit(code);const t=setTimeout(done,500);t.unref?.();process.stdout.write("",done)};',
+    'const safeAuth=(hdr)=>{if(typeof hdr!=="string")return false;const a=Buffer.from(hdr),b=Buffer.from("Bearer "+nonce);return a.length===b.length&&crypto.timingSafeEqual(a,b)};',
+    'const start=async(init)=>{nonce=String(init.nonce||"");if(nonce.length<32){emit({t:"exit",code:1,err:"invalid bridge nonce"});return shutdown(1)}',
+    'const cleanRoot=process.env.LINGSHU_WSL_CLEAN_ROOT||path.join(os.homedir(),".lingshu-swarm-clean");',
+    'const dshHome=path.join(cleanRoot,"dsh-home"),tmpDir=path.join(cleanRoot,"runtime","tmp");',
+    "fs.mkdirSync(dshHome,{recursive:true,mode:0o700});fs.mkdirSync(tmpDir,{recursive:true,mode:0o700});",
+    'server=http.createServer((req,res)=>{const url=(req.url||"").split("?")[0];',
+    'if(!safeAuth(req.headers.authorization)){res.writeHead(401,{"content-type":"application/json"});return res.end("{\\"error\\":{\\"message\\":\\"unauthorized\\"}}")}',
+    'if(req.method==="GET"&&url.endsWith("/models")){res.writeHead(200,{"content-type":"application/json"});return res.end(JSON.stringify({object:"list",data:[{id:init.model,object:"model"}]}))}',
+    'if(req.method!=="POST"||!(url==="/v1/chat/completions"||url==="/chat/completions")){res.writeHead(404);return res.end()}',
+    'const chunks=[];let total=0,tooLarge=false;req.on("data",(c)=>{if(tooLarge)return;total+=c.length;if(total>16*1024*1024){tooLarge=true;if(!res.headersSent){res.writeHead(413,{"content-type":"application/json"});res.end("{\\"error\\":{\\"message\\":\\"payload too large\\"}}")}req.destroy();return}chunks.push(c)});',
+    'req.on("end",()=>{if(tooLarge)return;let body;try{body=JSON.parse(Buffer.concat(chunks).toString("utf8"))}catch{res.writeHead(400);return res.end()}',
+    'const id=++reqSeq;pending.set(id,res);res.on("close",()=>{if(!res.writableEnded&&pending.delete(id))emit({t:"abort",id})});emit({t:"req",id,body})})});',
+    'await new Promise((r)=>server.listen(0,"127.0.0.1",r));const port=server.address().port;const mq=JSON.stringify(String(init.model));',
+    'patchPath=path.join(tmpDir,"bridge-"+crypto.randomUUID()+".yml");',
+    `const yml=["- id: session-title-llm","  disabled: true","- insert:","    - id: llm-pi-ai-lingshu-bridge","      name: '@deepseek-ai/dsh-llm-pi-ai/provider'","      config:","        provider: lingshu-bridge","        displayName: Lingshu Stdio Bridge","        apiKeyEnv: LINGSHU_WSL_BRIDGE_NONCE","        api: openai-completions","        baseURL: http://127.0.0.1:"+port+"/v1","        compat:","          supportsDeveloperRole: false","          supportsStore: false","          supportsUsageInStreaming: true","          requiresReasoningContentOnAssistantMessages: true","        models:","          - id: "+mq,"            contextWindow: "+Number(init.contextWindow||128000),"            maxTokens: "+Number(init.maxTokens||16384),"            input: [text]","- id: agent-default-model","  config:","    provider: lingshu-bridge","    model: "+mq].join("\\n")+"\\n";`,
+    'fs.writeFileSync(patchPath,yml,{mode:0o600});const mode=init.readOnly?"read-only":"workspace-write";',
+    'const cn=path.join(cleanRoot,"node","bin","node"),cd=path.join(cleanRoot,"runtime","node_modules","@deepseek-ai","dsh","lib","bin.js");',
+    'const cmd=(fs.existsSync(cn)&&fs.existsSync(cd))?[cn,cd]:["dsh"];',
+    'const args=["--profile","headless","--patch",patchPath,"--json","--permission-mode",mode,"--approval-policy","never",...(init.resumeId?["--session-id",String(init.resumeId)]:[]),"-"];',
+    `dsh=cp.spawn("bash",["-c","p=\\"$1\\"; shift; trap 'rm -f -- \\"$p\\"' EXIT INT TERM; \\"$@\\"","_",patchPath,...cmd,...args],{env:{...process.env,DSH_HOME:dshHome,DSH_PERMISSION_MODE:mode,LINGSHU_WSL_BRIDGE_NONCE:nonce},stdio:["pipe","pipe","pipe"]});`,
+    'dsh.stdin.end(String(init.prompt||""),"utf8");',
+    'const pipeLines=(st,tag)=>{st.setEncoding("utf8");let b="";st.on("data",(c)=>{b+=c;const ps=b.split(/\\r?\\n/);b=ps.pop()||"";for(const l of ps)emit({t:tag,line:l})});st.on("end",()=>{if(b)emit({t:tag,line:b})})};',
+    'pipeLines(dsh.stdout,"ev");pipeLines(dsh.stderr,"err");',
+    'dsh.on("error",(e)=>{emit({t:"err",line:String(e.message||e)});shutdown(1)});',
+    'dsh.on("close",(code)=>shutdown(typeof code==="number"?code:1))};',
+    'process.on("exit",cleanPatch);process.on("SIGTERM",()=>{try{dsh?.kill("SIGTERM")}catch{}shutdown(143)});process.on("SIGINT",()=>{try{dsh?.kill("SIGINT")}catch{}shutdown(130)});',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data",(c)=>{inBuf+=c;const ps=inBuf.split("\\n");inBuf=ps.pop()||"";for(const l of ps){if(!l.trim())continue;let m;try{m=JSON.parse(l)}catch{continue}',
+    'if(m.t==="init"){start(m).catch((e)=>{emit({t:"err",line:String(e)});shutdown(1)});continue}',
+    "const r=pending.get(m.id);if(!r)continue;",
+    'if(m.t==="res_head"){if(!r.headersSent)r.writeHead(m.status||200,{"content-type":m.contentType||"text/event-stream","cache-control":"no-cache"})}',
+    'else if(m.t==="res_chunk"){if(!r.writableEnded)r.write(m.data||"")}',
+    'else if(m.t==="res_end"){if(!r.writableEnded)r.end();pending.delete(m.id)}',
+    'else if(m.t==="res_err"){if(!r.headersSent){r.writeHead(m.status||502,{"content-type":"application/json"});r.end(JSON.stringify({error:{message:m.message||"bridge error"}}))}else if(!r.writableEnded)r.end();pending.delete(m.id)}}});',
+    'process.stdin.on("end",()=>{try{dsh?.kill("SIGTERM")}catch{}shutdown(1)});'
+  ].join("\n");
+}
+async function forwardHostLlmRequest(params) {
+  const { llm, route, body, signal, writeFrame, reqId, onUsage } = params;
+  const streamMode = body.stream === true;
+  const streamOpts = asJsonRecord(body.stream_options);
+  const includeUsage = streamOpts?.include_usage !== false;
+  const genOpts = convertOpenAiChatBodyToGenerateOptions(body, route, signal);
+  const sseState = createOpenAiSseState(route.model, includeUsage);
+  try {
+    const prepared = await llm.prepareCall({
+      provider: genOpts.provider,
+      model: genOpts.model,
+      ...genOpts.reasoningEffort !== void 0 ? { reasoningEffort: genOpts.reasoningEffort } : {},
+      ...genOpts.temperature !== void 0 ? { temperature: genOpts.temperature } : {},
+      ...genOpts.maxTokens !== void 0 ? { maxTokens: genOpts.maxTokens } : {},
+      ...genOpts.stop !== void 0 ? { stop: genOpts.stop } : {}
+    }, signal);
+    const stream = prepared.stream({ ...genOpts, ...prepared.config });
+    if (streamMode) {
+      writeFrame({ t: "res_head", id: reqId, status: 200, contentType: "text/event-stream; charset=utf-8" });
+      for await (const chunk of stream) {
+        if (signal.aborted) break;
+        if (chunk.type === "usage") onUsage(chunk.usage);
+        const out = streamChunkToOpenAiSseEvents(chunk, sseState);
+        if (out.error !== void 0) {
+          writeFrame({ t: "res_chunk", id: reqId, data: `data: ${JSON.stringify({ error: { message: out.error } })}
+
+` });
+          writeFrame({ t: "res_end", id: reqId });
+          return;
+        }
+        for (const ev of out.events) writeFrame({ t: "res_chunk", id: reqId, data: ev });
+        if (out.done) {
+          writeFrame({ t: "res_end", id: reqId });
+          return;
+        }
+      }
+      if (!signal.aborted) writeFrame({ t: "res_chunk", id: reqId, data: "data: [DONE]\n\n" });
+      writeFrame({ t: "res_end", id: reqId });
+      return;
+    }
+    let text = "", reasoning = "", finishReason = "stop";
+    const calls = /* @__PURE__ */ new Map();
+    for await (const chunk of stream) {
+      if (signal.aborted) break;
+      if (chunk.type === "text-delta") text += chunk.text;
+      else if (chunk.type === "reasoning-delta") reasoning += chunk.text;
+      else if (chunk.type === "tool-call-delta") {
+        const cur = calls.get(chunk.index) ?? { id: String(chunk.id), name: "", args: "" };
+        if (chunk.name && !cur.name) cur.name = chunk.name;
+        cur.args += chunk.argumentsDelta;
+        calls.set(chunk.index, cur);
+      } else if (chunk.type === "block-end" && chunk.block.type === "tool-call") {
+        if (!calls.has(chunk.index)) {
+          calls.set(chunk.index, { id: String(chunk.block.id), name: chunk.block.name, args: chunk.block.arguments });
+        }
+      } else if (chunk.type === "usage") {
+        sseState.lastUsage = toOpenAiWireUsage(chunk.usage);
+        onUsage(chunk.usage);
+      } else if (chunk.type === "finish") {
+        if (chunk.reason.kind === "error" || chunk.reason.kind === "aborted") {
+          writeFrame({ t: "res_err", id: reqId, status: 502, message: chunk.reason.failure.message });
+          return;
+        }
+        finishReason = chunk.reason.kind === "tool-calls" ? "tool_calls" : chunk.reason.kind === "max-tokens" ? "length" : "stop";
+      }
+    }
+    const toolCalls = [...calls.values()].map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } }));
+    const payload = {
+      id: sseState.id,
+      object: "chat.completion",
+      created: sseState.created,
+      model: sseState.model,
+      choices: [{
+        index: 0,
+        finish_reason: finishReason,
+        message: { role: "assistant", content: text || null, ...reasoning ? { reasoning_content: reasoning } : {}, ...toolCalls.length > 0 ? { tool_calls: toolCalls } : {} }
+      }],
+      ...sseState.lastUsage ? { usage: sseState.lastUsage } : {}
+    };
+    writeFrame({ t: "res_head", id: reqId, status: 200, contentType: "application/json" });
+    writeFrame({ t: "res_chunk", id: reqId, data: JSON.stringify(payload) });
+    writeFrame({ t: "res_end", id: reqId });
+  } catch (err) {
+    if (!signal.aborted) {
+      writeFrame({ t: "res_err", id: reqId, status: 502, message: err instanceof Error ? err.message : String(err) });
+    }
+  }
+}
+
+// src/modules/runners/wsl-llm-bridge.ts
+var MAX_SUMMARY_CHARS2 = 4e3;
+var MAX_FRAME_LINE_CHARS = 18 * 1024 * 1024;
+function runWslBridgedDshTurn(params) {
+  const { activeProcs, key, input, llm, route, readOnly, beforeDirty, wslTarget, startedAt, timeoutMs } = params;
+  const distro = safeWslDistro(input.wslDistro);
+  const cdPath = (input.wslWorkspacePath ?? input.workspacePath)?.trim();
+  const b64Proxy = Buffer.from(buildWslBridgeProxySource(), "utf8").toString("base64");
+  const innerBootstrap = [
+    WSL_CLEAN_ROOT_GUARD,
+    'export PATH="$CLEAN_ROOT/node/bin:$PATH"',
+    'nb="$CLEAN_ROOT/node/bin/node"',
+    '[ -x "$nb" ] || nb="$(command -v node)"',
+    '[ -n "$nb" ] || { echo "node not found in WSL2" >&2; exit 127; }',
+    'tmp_dir="$CLEAN_ROOT/runtime/tmp"',
+    'mkdir -p "$tmp_dir" && chmod 700 "$tmp_dir"',
+    'proxy_js="$(mktemp "$tmp_dir/bridge-proxy-XXXXXX.cjs")"',
+    `trap 'rm -f -- "$proxy_js"' EXIT INT TERM`,
+    `chmod 600 "$proxy_js" && printf %s '${b64Proxy}' | base64 -d > "$proxy_js"`,
+    'LINGSHU_WSL_CLEAN_ROOT="$CLEAN_ROOT" LINGSHU_WSL_PROXY_FILE="$proxy_js" "$nb" "$proxy_js"'
+  ].join("\n");
+  const b64Boot = Buffer.from(innerBootstrap, "utf8").toString("base64");
+  const inv = buildWslInvocation(
+    distro,
+    ["bash", "-lc", `source <(printf %s ${b64Boot} | base64 -d)`],
+    cdPath ? { cwd: cdPath } : void 0
+  );
+  const env = scrubExternalEnv("dsh");
+  const nonce = randomBytes3(32).toString("hex");
+  return new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawn4(inv.executable, inv.args, { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      input.telemetry?.recordTurnIdle(input.rootSessionId, input.memberName);
+      resolvePromise({
+        ok: false,
+        exitCode: null,
+        summaryText: "",
+        changedFiles: [],
+        readOnlyViolation: false,
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: Math.max(0, Date.now() - startedAt)
+      });
+      return;
+    }
+    let settled = false;
+    let cancelled = false;
+    let timedOut = false;
+    let stderrText = "";
+    let summaryText = "";
+    let finalText = "";
+    let externalSessionId = input.resumeId;
+    let lastError;
+    let lastToolName;
+    const reqControllers = /* @__PURE__ */ new Map();
+    const writeFrame = (frame) => {
+      if (!child.stdin || child.stdin.destroyed) return;
+      try {
+        child.stdin.write(`${JSON.stringify(frame)}
+`, "utf8");
+      } catch {
+      }
+    };
+    const activeEntry = { child, markCancelled: () => {
+      cancelled = true;
+    } };
+    activeProcs.set(key, activeEntry);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killChildProcessTree(child);
+    }, timeoutMs);
+    timer.unref?.();
+    const onAbort = () => {
+      cancelled = true;
+      void killChildProcessTree(child);
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    const reportUsage = (u) => {
+      const tariff = resolveRouteTariff(route.provider, route.model, input.providerPricing);
+      input.telemetry?.recordTokenUsage(
+        input.rootSessionId,
+        input.memberName,
+        u,
+        readOnly ? "boost" : "default",
+        { provider: route.provider, model: route.model, agentRuntime: "wsl:dsh", ...tariff !== void 0 ? { tariff } : {} }
+      );
+      input.onUsage?.({
+        provider: route.provider,
+        model: route.model,
+        agentRuntime: "wsl:dsh",
+        inputTokens: u.inputTokens,
+        cachedInputTokens: u.cacheReadTokens ?? 0,
+        outputTokens: u.outputTokens,
+        reasoningTokens: u.reasoningTokens ?? 0,
+        estimatedCostUsd: computeUsageCostUsd(u, tariff)
+      });
+    };
+    const handleDshLine = (raw) => {
+      const ev = parseCliStreamEvent("dsh", raw);
+      if (ev === null) return;
+      if (ev.externalSessionId) externalSessionId = ev.externalSessionId;
+      if (ev.toolStart) {
+        lastToolName = ev.toolStart.name;
+        input.telemetry?.recordToolStart(input.rootSessionId, input.memberName, ev.toolStart.name, ev.toolStart.targetSummary);
+      }
+      if (ev.toolEnd) {
+        input.telemetry?.recordToolEnd(
+          input.rootSessionId,
+          input.memberName,
+          ev.toolEnd.name === "tool" && lastToolName ? lastToolName : ev.toolEnd.name,
+          ev.toolEnd.ok
+        );
+      }
+      if (ev.reasoningDelta) input.telemetry?.recordStreamActivity(input.rootSessionId, input.memberName, "thinking");
+      if (ev.textDelta) {
+        summaryText += ev.textDelta;
+        if (summaryText.length > MAX_SUMMARY_CHARS2 * 2) summaryText = summaryText.slice(-MAX_SUMMARY_CHARS2);
+        input.telemetry?.recordStreamActivity(input.rootSessionId, input.memberName, "streaming");
+      }
+      if (ev.finalText) finalText = ev.finalText;
+      if (ev.error) lastError = ev.error;
+    };
+    const finalize = async (exitCode, spawnErr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+      if (activeProcs.get(key) === activeEntry) activeProcs.delete(key);
+      for (const ac of reqControllers.values()) ac.abort();
+      reqControllers.clear();
+      await killChildProcessTree(child);
+      input.telemetry?.recordTurnIdle(input.rootSessionId, input.memberName);
+      const { changedFiles, readOnlyViolation } = await collectChangedFilesAfterTurn(input.workspacePath, beforeDirty, readOnly, wslTarget);
+      const error = cancelled ? "外部执行体任务已取消" : spawnErr ?? (timedOut ? `外部执行体超时（${timeoutMs}ms）` : void 0) ?? (readOnlyViolation ? `只读角色 ${input.role} 发生违规文件修改，已自动丢弃：${changedFiles.join(", ")}` : void 0) ?? lastError ?? (exitCode !== 0 ? stderrText.trim().slice(0, 400) || `进程退出码 ${String(exitCode)}` : void 0);
+      resolvePromise({
+        ok: !cancelled && !spawnErr && !timedOut && !readOnlyViolation && exitCode === 0 && !lastError,
+        exitCode,
+        ...externalSessionId ? { externalSessionId } : {},
+        summaryText: (finalText || summaryText).trim().slice(-MAX_SUMMARY_CHARS2),
+        changedFiles,
+        readOnlyViolation,
+        ...cancelled ? { cancelled: true } : {},
+        ...error ? { error } : {},
+        durationMs: Math.max(0, Date.now() - startedAt)
+      });
+    };
+    attachLineReader(child.stdout, "stdout", () => {
+    }, (line) => {
+      if (!line.trim().startsWith("{")) return;
+      let frame;
+      try {
+        frame = asJsonRecord(JSON.parse(line));
+      } catch {
+        return;
+      }
+      if (!frame) return;
+      if (frame.t === "ev" && typeof frame.line === "string") handleDshLine(frame.line);
+      else if (frame.t === "err" && typeof frame.line === "string") stderrText = (stderrText + frame.line + "\n").slice(-4096);
+      else if (frame.t === "abort" && typeof frame.id === "number") {
+        reqControllers.get(frame.id)?.abort();
+        reqControllers.delete(frame.id);
+      } else if (frame.t === "req" && typeof frame.id === "number") {
+        const id = frame.id;
+        const body = asJsonRecord(frame.body);
+        if (!body) {
+          writeFrame({ t: "res_err", id, status: 400, message: "invalid request body" });
+          return;
+        }
+        const ac = new AbortController();
+        reqControllers.set(id, ac);
+        void forwardHostLlmRequest({ llm, route, body, signal: ac.signal, writeFrame, reqId: id, onUsage: reportUsage }).finally(() => {
+          reqControllers.delete(id);
+        });
+      } else if (frame.t === "exit") {
+        void finalize(typeof frame.code === "number" ? frame.code : 1, typeof frame.err === "string" ? frame.err : void 0);
+      }
+    }, MAX_FRAME_LINE_CHARS);
+    attachLineReader(child.stderr, "stderr", (c) => {
+      stderrText = (stderrText + c).slice(-4096);
+    });
+    child.once("error", (err) => {
+      void finalize(null, err.message);
+    });
+    child.once("close", (code) => {
+      void finalize(code);
+    });
+    writeFrame({
+      t: "init",
+      nonce,
+      model: route.model,
+      prompt: input.prompt,
+      readOnly,
+      ...input.resumeId ? { resumeId: input.resumeId } : {},
+      contextWindow: 128e3,
+      maxTokens: 16384
+    });
+  });
+}
+
 // src/modules/runners/cli-runner.ts
 var DEFAULT_CLI_TURN_TIMEOUT_MS = 10 * 6e4;
-var MAX_SUMMARY_CHARS2 = 4e3;
+var MAX_SUMMARY_CHARS3 = 4e3;
 var MAX_LINE_BUFFER_CHARS2 = 2 * 1024 * 1024;
 var ExternalCliWorkerRunner = class {
   id = "external-cli-acp";
@@ -6537,6 +7133,20 @@ var ExternalCliWorkerRunner = class {
         timeoutMs
       });
     }
+    if (spec.kind === "dsh" && spec.env === "wsl" && process.platform === "win32" && input.llm !== void 0 && input.route !== void 0) {
+      return runWslBridgedDshTurn({
+        activeProcs: this.activeProcs,
+        key,
+        input,
+        llm: input.llm,
+        route: input.route,
+        readOnly,
+        beforeDirty,
+        wslTarget,
+        startedAt,
+        timeoutMs
+      });
+    }
     const resolvedCmd = plan.useWsl ? { executable: plan.executable, args: plan.args } : resolveWin32Command(plan.executable, plan.args, plan.env);
     return new Promise((resolvePromise) => {
       let child;
@@ -6547,11 +7157,12 @@ var ExternalCliWorkerRunner = class {
       let stdoutOverflow = false;
       let stderrText = "";
       let summaryText = "";
+      let finalText = "";
       let externalSessionId = input.resumeId;
       let lastError;
       let lastToolName;
       try {
-        child = spawn4(resolvedCmd.executable, resolvedCmd.args, {
+        child = spawn5(resolvedCmd.executable, resolvedCmd.args, {
           cwd: spec.env === "wsl" ? void 0 : input.workspacePath,
           env: plan.env,
           windowsHide: true,
@@ -6607,9 +7218,10 @@ var ExternalCliWorkerRunner = class {
         if (ev.reasoningDelta) input.telemetry?.recordStreamActivity(input.rootSessionId, input.memberName, "thinking");
         if (ev.textDelta) {
           summaryText += ev.textDelta;
-          if (summaryText.length > MAX_SUMMARY_CHARS2 * 2) summaryText = summaryText.slice(-MAX_SUMMARY_CHARS2);
+          if (summaryText.length > MAX_SUMMARY_CHARS3 * 2) summaryText = summaryText.slice(-MAX_SUMMARY_CHARS3);
           input.telemetry?.recordStreamActivity(input.rootSessionId, input.memberName, "streaming");
         }
+        if (ev.finalText) finalText = ev.finalText;
         if (ev.usage) {
           const tariff = resolveRouteTariff(spec.kind, spec.id, input.providerPricing);
           input.telemetry?.recordTokenUsage(
@@ -6684,7 +7296,7 @@ var ExternalCliWorkerRunner = class {
           ok: !cancelled && !spawnErr && !timedOut && !readOnlyViolation && exitCode === 0 && !lastError,
           exitCode,
           ...externalSessionId ? { externalSessionId } : {},
-          summaryText: summaryText.trim().slice(-MAX_SUMMARY_CHARS2),
+          summaryText: (finalText || summaryText).trim().slice(-MAX_SUMMARY_CHARS3),
           changedFiles,
           readOnlyViolation,
           ...cancelled ? { cancelled: true } : {},
@@ -6750,13 +7362,13 @@ function createRunnersModule() {
 }
 
 // src/modules/store-board/board.ts
-import { brandString as brandString3 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString4 } from "@deepseek-ai/dsh-brand";
 
 // src/modules/store-board/jsonl.ts
-import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { createUserMessage as createUserMessage2 } from "@deepseek-ai/dsh-llm";
 import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
 function createSwarmDispatchMessage(input) {
-  return createUserMessage({
+  return createUserMessage2({
     content: [{ type: "text", text: input.text }],
     source: {
       kind: DISPATCH_MESSAGE_SOURCE_KIND,
@@ -7028,7 +7640,7 @@ async function sweepWatchdogRoots(deps) {
 }
 
 // src/modules/store-board/board-controls.ts
-import { brandString as brandString2 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString3 } from "@deepseek-ai/dsh-brand";
 async function runSteerWorker(deps, rootSessionId, memberName, message, channel) {
   const rootAgent = deps.resolveRootAgent(rootSessionId);
   if (rootAgent === void 0) throw new Error("dsh-swarm: root session is not active");
@@ -7051,7 +7663,7 @@ async function runSteerWorker(deps, rootSessionId, memberName, message, channel)
     meta: { kind: "steer" }
   });
   deps.touchActivity(rootAgent.id);
-  const targetSid = member.role === "coordinator" ? rootAgent.id : member.sessionId ? brandString2(member.sessionId) : void 0;
+  const targetSid = member.role === "coordinator" ? rootAgent.id : member.sessionId ? brandString3(member.sessionId) : void 0;
   if (targetSid !== void 0) {
     deps.clearParked(targetSid);
     deps.clearPostedOnWake(targetSid);
@@ -7113,7 +7725,7 @@ async function runRejectAndRetryWorker(deps, rootSessionId, memberName, reason, 
     }
   });
   deps.touchActivity(rootAgent.id);
-  const targetSid = member.sessionId ? brandString2(member.sessionId) : void 0;
+  const targetSid = member.sessionId ? brandString3(member.sessionId) : void 0;
   if (targetSid !== void 0) {
     deps.clearParked(targetSid);
     deps.clearPostedOnWake(targetSid);
@@ -7226,7 +7838,7 @@ var SwarmBoardRuntime = class {
         const st = this.store.getState(tracked.rootAgent.session);
         if (st !== null) {
           for (const m of st.members) {
-            if (m.sessionId) this.cleanupAgent(brandString3(m.sessionId));
+            if (m.sessionId) this.cleanupAgent(brandString4(m.sessionId));
           }
         }
       } catch {
@@ -7316,7 +7928,7 @@ var SwarmBoardRuntime = class {
     const authorMember = state.members.find((m) => m.name === authorLower);
     if (authorMember !== void 0) {
       this.clearMemberWatchdogAlerts(rootAgent.id, authorMember.name);
-      const authorSid = authorMember.role === "coordinator" ? rootAgent.id : authorMember.sessionId ? brandString3(authorMember.sessionId) : void 0;
+      const authorSid = authorMember.role === "coordinator" ? rootAgent.id : authorMember.sessionId ? brandString4(authorMember.sessionId) : void 0;
       if (authorSid !== void 0) this.markPosted(authorSid);
       if (authorMember.lastPostedSeq !== record.seq) {
         this.store.patchMember(rootAgent.session, state.handoffId, authorMember.name, { lastPostedSeq: record.seq });
@@ -7356,7 +7968,7 @@ var SwarmBoardRuntime = class {
     for (const m of latestState.members) {
       if (m.name === authorLower || !shouldWakeMember(m, record)) continue;
       if (m.role === "verifier" || m.role === "critic") taggedVerifierOrCritic = true;
-      const targetSid = m.role === "coordinator" ? rootAgent.id : m.sessionId ? brandString3(m.sessionId) : void 0;
+      const targetSid = m.role === "coordinator" ? rootAgent.id : m.sessionId ? brandString4(m.sessionId) : void 0;
       if (targetSid !== void 0) {
         this.clearParked(targetSid);
         this.clearPostedOnWake(targetSid);
@@ -7379,7 +7991,7 @@ var SwarmBoardRuntime = class {
     const wakeupText = `[公共板新消息 #${record.seq}] @${record.author}${record.tag !== "note" ? ` [${record.tag}]` : ""}: ${previewBody}`;
     for (const targetName of wokeNames) {
       const targetMember = latestState.members.find((m) => m.name === targetName);
-      const targetSid = targetMember?.role === "coordinator" ? rootAgent.id : targetMember?.sessionId ? brandString3(targetMember.sessionId) : void 0;
+      const targetSid = targetMember?.role === "coordinator" ? rootAgent.id : targetMember?.sessionId ? brandString4(targetMember.sessionId) : void 0;
       if (targetName === "coordinator") {
         const headlessWaiter = this.headlessCoordWaiters.get(rootAgent.id);
         if (headlessWaiter !== void 0) {
@@ -8172,6 +8784,54 @@ var swarmSummaryProjectionDefinition = {
 };
 
 // src/modules/store-board/store.ts
+function normalizeDoubleEscapedNewlines(text) {
+  if (!text.includes("\\n") || text.includes("\n")) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const fence = "`".repeat(tickLen);
+      let search = i + tickLen;
+      let close = -1;
+      while (search < text.length) {
+        const hit = text.indexOf(fence, search);
+        if (hit === -1) break;
+        const prevTick = hit > 0 && text[hit - 1] === "`";
+        const nextTick = hit + tickLen < text.length && text[hit + tickLen] === "`";
+        if (!prevTick && !nextTick) {
+          close = hit;
+          break;
+        }
+        search = hit + 1;
+      }
+      if (close !== -1) {
+        out += text.slice(i, close + tickLen);
+        i = close + tickLen;
+      } else {
+        out += fence;
+        i += tickLen;
+      }
+      continue;
+    }
+    if (text[i] === "\\") {
+      let bs = 1;
+      while (i + bs < text.length && text[i + bs] === "\\") bs += 1;
+      if (bs % 2 === 1 && text[i + bs] === "n") {
+        out += "\\".repeat(bs - 1) + "\n";
+        i += bs + 1;
+      } else {
+        out += "\\".repeat(bs);
+        i += bs;
+      }
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
 var SwarmStore = class {
   constructor(ctx, events) {
     this.ctx = ctx;
@@ -8222,7 +8882,11 @@ var SwarmStore = class {
   appendBoardPost(session, input) {
     const current = this.getState(session);
     const nextSeq = input.seq ?? (current?.handoffId === input.handoffId ? current.boardHeadSeq : 0) + 1;
-    return writeBoardRecord(session, { ...input, seq: nextSeq }).record;
+    return writeBoardRecord(session, {
+      ...input,
+      text: normalizeDoubleEscapedNewlines(input.text),
+      seq: nextSeq
+    }).record;
   }
   saveRoster(session, input) {
     const record = writeRosterSnapshot(session, input).record;
@@ -8450,14 +9114,14 @@ function createStoreBoardModule() {
 }
 
 // src/modules/orchestrator/manager.ts
-import { brandString as brandString7 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString8 } from "@deepseek-ai/dsh-brand";
 
 // src/modules/orchestrator/dispatch.ts
-import { brandString as brandString5 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString6 } from "@deepseek-ai/dsh-brand";
 import { installModelSelection } from "@deepseek-ai/dsh-agent";
 
 // src/modules/orchestrator/helpers.ts
-import { brandString as brandString4 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString5 } from "@deepseek-ai/dsh-brand";
 
 // src/modules/orchestrator/types.ts
 var MAX_FAILOVERS_PER_TURN = 2;
@@ -8516,7 +9180,7 @@ function toModelSelection(route) {
   return {
     provider: route.provider,
     model: route.model,
-    ...route.reasoningEffort !== void 0 && route.reasoningEffort.length > 0 ? { reasoningEffort: brandString4(route.reasoningEffort) } : {}
+    ...route.reasoningEffort !== void 0 && route.reasoningEffort.length > 0 ? { reasoningEffort: brandString5(route.reasoningEffort) } : {}
   };
 }
 function fromModelSelection(sel) {
@@ -9489,6 +10153,17 @@ function dispatchExternalWorker(oc, rootAgent, member, handoffId, text, reason, 
   if (member.state !== "working") oc.store.patchMember(rootAgent.session, handoffId, member.name, { state: "working" });
   const cfg = oc.getConfig();
   const isWsl = member.agentEnv === "wsl";
+  let bridgeRoute;
+  if (member.model !== void 0 && oc.isProviderRegistered(member.model.provider)) {
+    bridgeRoute = member.model;
+  } else {
+    try {
+      bridgeRoute = oc.getRootBaselineRoute(rootAgent);
+    } catch {
+      bridgeRoute = void 0;
+    }
+  }
+  const hostLlm = oc.ctx.get("llm");
   void runner.runTurn({
     rootSessionId: rootAgent.id,
     memberName: member.name,
@@ -9501,6 +10176,7 @@ function dispatchExternalWorker(oc, rootAgent, member, handoffId, text, reason, 
     resumeId: member.externalSessionId,
     telemetry: oc.getTelemetry(),
     providerPricing: cfg.providerPricing,
+    ...hostLlm !== void 0 && bridgeRoute !== void 0 ? { llm: hostLlm, route: bridgeRoute } : {},
     onUsage: (ev) => {
       oc.getRouter()?.recordLedgerUsage({
         routeKey: routeKeyOf(ev.provider, ev.model),
@@ -9527,7 +10203,7 @@ function dispatchExternalWorker(oc, rootAgent, member, handoffId, text, reason, 
     }
     if (result.cancelled) return;
     if (reason === "brief" && meta?.toSeq !== void 0 && member.sessionId) {
-      oc.hooks.onInitialBriefDelivered?.(brandString5(member.sessionId), meta.toSeq);
+      oc.hooks.onInitialBriefDelivered?.(brandString6(member.sessionId), meta.toSeq);
     }
     if (oc.hooks.onExternalTurnComplete !== void 0) {
       await oc.hooks.onExternalTurnComplete(rootAgent, member.name, result);
@@ -9646,7 +10322,7 @@ function drainQueue(oc, cbs) {
 
 // src/modules/orchestrator/lifecycle.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { brandString as brandString6 } from "@deepseek-ai/dsh-brand";
+import { brandString as brandString7 } from "@deepseek-ai/dsh-brand";
 import { SessionLogOffset } from "@deepseek-ai/dsh-session";
 async function buildForkSeed(oc, sourceSessionId, signal) {
   const query = oc.ctx.get("sessionQuery");
@@ -9695,10 +10371,10 @@ async function spawnWorkerImpl(oc, options, cbs) {
       if (oc.getCliRunner() === void 0) {
         throw new Error(`dsh-swarm: external agent "${runtimeSpec.id}" requires ExternalCliWorkerRunner`);
       }
-      if (oc.getConfig().externalAgentsEnabled === false) {
+      if (runtimeSpec.kind !== "dsh" && oc.getConfig().externalAgentsEnabled === false) {
         throw new Error("dsh-swarm: external agents are disabled by configuration (externalAgentsEnabled: false)");
       }
-      const extSessionId = brandString6(`swarm-ext-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
+      const extSessionId = brandString7(`swarm-ext-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
       const now2 = Date.now();
       const extMember = {
         name: name2,
@@ -9754,7 +10430,7 @@ async function spawnWorkerImpl(oc, options, cbs) {
     } else if (effectiveContextMode === "diff" && options.diffSummary !== void 0) {
       diffPreamble = options.diffSummary.trim();
     }
-    const workerSessionId = brandString6(`swarm-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
+    const workerSessionId = brandString7(`swarm-${options.handoffId.slice(0, 8)}-${name2}-${randomUUID3().slice(0, 8)}`);
     const now = Date.now();
     const member = {
       name: name2,
@@ -9986,7 +10662,7 @@ async function killWorkerImpl(oc, rootAgent, memberName, reason, settle) {
   const tombstone = { ...member, state: "killed", ...reason ? { killReason: reason } : {}, updatedAt: now };
   oc.store.patchMember(rootAgent.session, state.handoffId, name2, { state: "killed", ...reason ? { killReason: reason } : {} }, void 0, now);
   if (member.sessionId !== void 0) {
-    const ext = oc.externalResumed.get(brandString6(member.sessionId));
+    const ext = oc.externalResumed.get(brandString7(member.sessionId));
     if (ext !== void 0) {
       if (ext.agent.status === "running") ext.agent.cancel({ kind: "parent" });
       attachKilledTombstoneGuard(oc, ext.agent.ctx, rootAgent.id, name2);
@@ -10300,7 +10976,7 @@ var SwarmSessionManager = class {
       return "dispatched";
     }
     if (member.sessionId !== void 0) {
-      const ext = this.externalResumed.get(brandString7(member.sessionId));
+      const ext = this.externalResumed.get(brandString8(member.sessionId));
       if (ext !== void 0 && !ext.killed) {
         if (member.state !== "working") this.store.patchMember(rootAgent.session, state.handoffId, name2, { state: "working" });
         ext.agent.followup(createSwarmDispatchMessage({ handoffId: state.handoffId, reason, text, fromSeq: meta?.fromSeq, toSeq: meta?.toSeq }));
@@ -10405,7 +11081,7 @@ var SwarmSessionManager = class {
     const pendingResume = this.inFlightResumes.get(key);
     if (pendingResume !== void 0) return pendingResume;
     if (member.sessionId === void 0) throw new Error(`dsh-swarm: member "${member.name}" has no persisted sessionId to resume`);
-    const resumeSessionId = brandString7(member.sessionId);
+    const resumeSessionId = brandString8(member.sessionId);
     const resumePromise = (async () => {
       this.selfResumingSessionIds.add(resumeSessionId);
       try {
@@ -10554,24 +11230,24 @@ function formatNotebookCapabilityHint(hasNotebookRecall) {
 // src/modules/prompt/coordinator.ts
 var COORDINATOR_PROTOCOL = `## dsh-swarm (/handoff) 协调者协议
 
-你是本次 /handoff 协作的 **协调者 (@coordinator)**，融合 **Swarm + Teamwork + Boost + Grill-Me**：
+你是 /handoff **协调者 (@coordinator)**（Swarm + Teamwork + Boost + Grill-Me）：
 
 ### 1. 记忆检索与先探查后澄清（LLMnotBook + Grill-Me）
-- **先查记忆：** 若有 \`notebook_recall\`，拆解前先检索 \`@recent\` 或相关历史决策并引用进简报。**严禁切换协调者自身模型**，以防吊销 LLMnotBook 主授权。
-- **先探查再澄清（Grill-Me）：** 提问前**必先快速探查**仓库配置与入口文件（如 \`package.json\`/目录结构），**代码可查事实禁问**！仅在交互模式且仍存高影响歧义时，用 \`ask_user_question\` 提 **最多 3 个**选择题（推荐项置顶标 \`(推荐)\`）；\`--fast\`、需求明确或非交互模式直接跳过。
+- **先查记忆：** 若有 \`notebook_recall\`，先查 \`@recent\` 或历史决策并写入简报。**严禁切换协调者自身模型**（防吊销授权）。
+- **先探查再澄清（Grill-Me）：** 提问前**必先快速探查**配置与入口，**代码可查事实禁问**！仅交互且存高影响歧义时用 \`ask_user_question\` 提 **最多 3 个**选择题（推荐标 \`(推荐)\`）；\`--fast\`、明确或非交互直接跳过。
 
 ### 2. 规模法则、增量计划与任务纪律（Swarm + Teamwork）
-- **1 / 2 / 3+ 自适应规模：** 1 文件小改直接自改自验；2 独立切片用 1–2 个 worker；3+ 并行切片拆分互斥垂直切片并配独立只读 \`verifier\` 做全契约验收。
-- **禁侦察兵与增量 \`plan\`：** 严禁生成纯读文件的 \`explorer\`/\`scout\`；你自己快速探查后用 \`swarm{action:'plan'}\` 按 \`id\` 增量更新里程碑 DAG（默认增量 upsert），再派发 \`add\`。**2+ 并行切片**须先约定共享接口，核心入口切片优先落地可编译入口并发 \`[checkpoint]\` 尽早联调。
-- **自包含简报与唯一通道：** \`add\` 冷启动不继承主历史，简报须写清 \`ownedPaths\`/禁改范围、共享契约/记忆引用、验收命令与汇报目标。**严禁混用外部 subagent/team/workflow 工具**。\`waiting\` 成员零成本保留暖上下文，优先 \`@name\` 复用；\`kill\` 是永久墓碑并删工作树（绝不作暂停）。
+- **1 / 2 / 3+ 自适应规模：** 1 文件小改直接自改自验；2 切片派 1–2 worker；3+ 并行拆互斥切片并配只读 \`verifier\` 全契约验收。
+- **禁侦察兵与增量 \`plan\`：** 严禁派纯读 \`explorer\`/\`scout\`；自查后用 \`swarm{action:'plan'}\` 按 \`id\` 增量 upsert DAG 再 \`add\`。2+ 切片先定共享接口，核心切片先发可编译 \`[checkpoint]\` 联调。
+- **自包含简报与唯一通道：** \`add\` 冷启动（默认底座**省略 \`agent\`**，勿传 \`agent:"dsh"\`），简报写清 \`ownedPaths\`/禁改、契约/记忆与验收命令。**严禁混用外部 subagent/team/workflow**。\`waiting\` 优先 \`@name\` 复用；\`kill\` 永久删树（禁作暂停）。
 
 ### 3. Boost 攻坚四步闭环（去偏见 \`diff\` 质询）
-- 在 \`boost\` 模式、强耦合难题或同一任务验证连续失败 **2 次** (\`attempts >= 2\`) 时：通过 \`swarm{action:'add', role:'critic', tier:'boost'}\`（跨模型由内核自动注入 \`diff\` 上下文省 token 且去自证偏见；同模型可用 \`fork:'<worker>'\`）派只读质询专家（可配合 \`swarm{action:'model', name:'<worker>', tier:'boost'}\` 升档作者，禁切协调者），执行 **编写 -> Critic 对抗找茬 (\`@<作者> [blocked]\` + \`file:line\` + \`#seq\`) -> 作者修复 -> 只读 \`verifier\` (\`tier:'boost'\`) 全契约回归（每次修复重跑完整测试集）**。
+- \`boost\` 模式、强耦合难题或连败 **2 次** (\`attempts >= 2\`)：调 \`swarm{action:'add', role:'critic', tier:'boost'}\`（跨模型由内核自动注入 \`diff\`；同模型可 \`fork:'<worker>'\`，可 \`swarm{action:'model', name:'<worker>', tier:'boost'}\` 升档作者，禁切协调者），走 **编写 -> Critic 对抗找茬 (\`@<作者> [blocked]\` + \`file:line\` + \`#seq\`) -> 修复 -> \`land\` 后只读 \`verifier\` (\`tier:'boost'\`) 重跑完整测试集**。
 
-### 4. 影子验证落盘、自动游标与双向记忆收尾
-- **先 \`land\` 再 \`kill\`：** 隔离工作树 (\`tree\`) 验收通过后必须先 \`swarm{action:'land', name}\` 合入主树再 \`kill\`（含未合入改动的裸 \`kill\` 会被拦截，仅确认废弃改向时传 \`force:true\`；人工回滚走 \`/handoff 撤销合入\`）。
-- **\`#seq\` 指针与 \`swarm_wait\` 自动游标：** 引用前文写 \`#seq\` 并用 \`read_board{seqs:[...]}\` 读取；\`@name\` 仅作唤醒门铃（禁抄送 CC）。等待回报时调用 \`swarm_wait\`（内核自动按你实际已读最大 \`#seq\` 钳制游标，\`since\` 可省略或传已读最大 \`#seq\`）。
-- **收尾与记忆反哺：** 确认全部工作树已合入/清理后，发不带 \`@\` 的 \`[done] <摘要>\` 收尾，并向用户汇报修改文件、验证结果、残留风险及 \`## 架构决策与避坑记录\`（反哺主会话 LLMnotBook 记忆沉淀）。`;
+### 4. 先合入再验收、零消耗等待与双向记忆收尾
+- **先联合 \`land\` 再 \`inherit\` 验收与 \`kill\`：** 多 \`tree\` 工蜂完活后，**优先**调 \`swarm{action:'land', name:'all'}\`（单树传 \`<name>\`）一次性联合影子验证并合入全部工作树（防跨模块单树死锁），**再**以 \`workspace:'inherit'\` 派只读 \`verifier\` 验收（禁 \`land\` 前派），全绿后 \`kill\`（未合入裸 \`kill\` 拦截，废弃传 \`force:true\`；回滚走 \`/handoff 撤销合入\`）。
+- **派完即 \`swarm_wait\`（严禁轮询）与 \`#seq\`：** 派完成员**立刻调 \`swarm_wait\` 零消耗休眠**（内核自动按你实际已读最大 \`#seq\` 钳制游标，\`since\` 可省略），**严禁 \`sleep\`/\`Start-Sleep\`、循环调 \`status\` 或偷读未合入工作树**！引用写 \`#seq\` 并用 \`read_board{seqs:[...]}\` 读；\`@name\` 仅作唤醒门铃（禁抄送 CC）。
+- **收尾与记忆反哺：** 工作树全部合入/清理且验收全绿后，发不带 \`@\` 的 \`[done] <摘要>\` 收尾，汇报修改文件、验证结果、残留风险及 \`## 架构决策与避坑记录\`（反哺记忆）。`;
 var DEFAULT_AGENT_STRENGTH = {
   claude: "前端UI/跨文件重构",
   codex: "算法/单测/代码审计",
@@ -10585,19 +11261,22 @@ function normalizePromptMode(mode) {
   if (mode === "team") return "teamwork";
   return mode;
 }
-function formatAvailableAgentsHint(availableAgents) {
-  if (!availableAgents || availableAgents.length === 0) return null;
-  const extras = availableAgents.filter((a) => a.available && a.id !== "dsh");
-  if (extras.length === 0) return null;
+function formatAvailableAgentsHint(availableAgents, effectiveDefaultEnvOrOpts) {
+  const effectiveEnv = typeof effectiveDefaultEnvOrOpts === "string" ? effectiveDefaultEnvOrOpts : effectiveDefaultEnvOrOpts?.effectiveDefaultEnv;
+  const defaultLabel = effectiveEnv === "wsl" ? "默认 `wsl:dsh`（省略 `agent` 即走 WSL2 ext4）" : "默认 `dsh`（省略 `agent`）";
+  const extras = (availableAgents ?? []).filter((a) => a.available && a.id !== "dsh");
+  if (extras.length === 0) {
+    return effectiveEnv === "wsl" ? `- 执行底座：${defaultLabel}。` : null;
+  }
   const items = extras.slice(0, 6).map((a) => {
     const rawStrength = (a.strengths ?? DEFAULT_AGENT_STRENGTH[a.kind] ?? "专项协作").trim();
-    const cleanStrength = rawStrength.length > 16 ? rawStrength.slice(0, 16) : rawStrength;
+    const cleanStrength = rawStrength.length > 12 ? rawStrength.slice(0, 12) : rawStrength;
     const wslSuffix = a.env === "wsl" && !/wsl|linux/i.test(cleanStrength) ? "/WSL2" : "";
     return `\`${a.id}\`(${cleanStrength}${wslSuffix})`;
   });
   return [
-    `- 可用异构执行体（\`add\` 可选传 \`agent\`，默认 \`dsh\`）：${items.join(" | ")}。`,
-    "- 异构分工纪律：按切片专长选 `agent`（POSIX/Linux 构建优先 `wsl:*`）；外部执行体单轮结束自动回帖 `#seq`，发 `@name` 自动原位续接并照常走 `land` 验证。"
+    `- 可用异构执行体（\`add\` 可选 \`agent\`，${defaultLabel}）：${items.join(" | ")}。`,
+    "- 异构纪律：按专长选 `agent`（Linux 构建优先 `wsl:*`）；单轮结束自动回帖 `#seq`，`@name` 原位续接并走 `land` 验证。"
   ].join("\n");
 }
 function resolveModeRule(normalized) {
@@ -10605,9 +11284,9 @@ function resolveModeRule(normalized) {
     case "fast":
       return "模式要求 (`--fast`)：跳过 `grill-me` (`ask_user_question`)，先快速探查代码后直接锁定合理假设，优先内联或最小切片极速交付并自验。";
     case "boost":
-      return '模式要求 (`--boost`)：核心切片与验收启用 `tier: "boost"`，强制执行 **编写 -> Critic 对抗找茬（内核自动注入 `diff` 直审或去偏见 `fork`） -> 修复 -> 全契约 Verifier** 四步闭环后再 `land`。';
+      return '模式要求 (`--boost`)：核心切片与验收启用 `tier: "boost"`，强制执行 **编写 -> Critic 对抗找茬（内核自动注入 `diff` 直审或去偏见 `fork`） -> 修复 -> `land` 后全契约 Verifier** 四步闭环。';
     case "teamwork":
-      return '模式要求 (`--teamwork`)：派发 `add` 前必须先调用 `swarm{action:"plan"}` 录入里程碑 DAG（`id`/`title`/`owner`/`blockedBy`/`ownedPaths`/`acceptance`/`status`），严格按 `blockedBy` 与 `[checkpoint]` 增量更新至 `done`。';
+      return '模式要求 (`--teamwork`)：`add` 前必调 `swarm{action:"plan"}` 录入 DAG（`id`/`title`/`owner`/`blockedBy`/`ownedPaths`/`acceptance`/`status`），按 `blockedBy` 与 `[checkpoint]` 推进至 `done`。';
     default:
       return "模式要求 (`swarm`)：严格按 `1 / 2 / 3+` 自适应规模推进；若同一切片连续失败 2 次，自动升档 `boost` + `critic` 闭环攻坚。";
   }
@@ -10623,7 +11302,7 @@ function buildModeOverlay(mode, options) {
   if (options?.hasNotebookRecall !== void 0) {
     caps.push(formatNotebookCapabilityHint(options.hasNotebookRecall));
   }
-  const agentsHint = formatAvailableAgentsHint(options?.availableAgents);
+  const agentsHint = formatAvailableAgentsHint(options?.availableAgents, options?.effectiveDefaultEnv);
   const lines = [
     caps.length > 0 || agentsHint ? "### 5. 运行模式与环境" : "### 5. 运行模式",
     `- ${modeRule}`,
@@ -10638,7 +11317,8 @@ function buildCoordinatorProtocol(options) {
 ${buildModeOverlay(options.mode, {
     hasUserQuestions: options.hasUserQuestions,
     hasNotebookRecall: options.hasNotebookRecall,
-    availableAgents: options.availableAgents
+    availableAgents: options.availableAgents,
+    effectiveDefaultEnv: options.effectiveDefaultEnv
   })}`;
 }
 function mountCoordinatorPromptText(rootCtx, staticProtocol, getState) {
@@ -10670,8 +11350,9 @@ function buildWorkerRoleSection(desc) {
   if (desc.role === "verifier") {
     return [
       `你是只读 **独立验证者 (@${desc.name})**（硬只读沙箱，无写权限，严禁改码）。`,
+      "- **1–3 步极速直验：** 直读目标改动文件并**一次跑完**简报验收命令，1–3 步内直接给出结论；**严禁**全仓漫游、禁止查代理列表（`list_agents`）或重复重跑已绿测试。",
       "- **全契约验收：** 核查公共接口、错误/边界路径、跨切片联动与完整测试命令输出，绝不只跑 happy-path。",
-      '- **强制 `[blocked]` 驳回与闭环：** 发现缺陷必须以 `@<作者> [blocked]` 开头附 `file:line` 与 `#seq` 直连作者（禁抄送 `@coordinator`）；作者修复后必须**重跑完整测试集**；全绿后**同回合** `post_message("@coordinator [done] PASS <命令与证据>")` + `swarm_wait`。'
+      '- **强制 `[blocked]` 驳回与闭环：** 发现缺陷必须以 `@<作者> [blocked]` 开头附 `file:line` 与 `#seq` 直连作者（禁抄送 `@coordinator`）；作者修复后必须**重跑完整测试集**；全绿后**同回合** `post_message("@coordinator [done] PASS <命令与证据>")` + `swarm_wait`（若在外部单轮 CLI 无 `post_message`，直接输出 `PASS <命令与证据>` 结束）。'
     ].join("\n");
   }
   if (desc.role === "critic") {
@@ -10685,6 +11366,7 @@ function buildWorkerRoleSection(desc) {
   }
   return [
     `你是并行 **执行者 (@${desc.name})**，端到端负责分配给你的垂直切片。`,
+    "- **聚焦直办禁过度探索：** 仅读简报与 `ownedPaths` 直接相关文件，小改动一步实现并跑通一次验收即汇报 `[done]`，严禁全仓漫游或反复空转。",
     ...desc.tier === "boost" ? ["- **Boost 高推理自检：** 提交前自行复核边界条件、并发锁与错误恢复路径。"] : [],
     `- **子助手管理：** 若用 \`swarm{action:"add"}\` 生成 helper，须令其向 \`@${desc.name}\` 汇报，且你发 \`[done]\` 前必须先 \`land\` 并 \`kill\` 全部子 helper。`
   ].join("\n");
@@ -10829,71 +11511,38 @@ function createPromptModule() {
   };
 }
 
-// src/modules/shadow-verify/detect.ts
-import { existsSync as existsSync6, readFileSync as readFileSync4 } from "node:fs";
-import { join as join5 } from "node:path";
-function detectShadowVerifyCommand(projectDir) {
-  const pkgPath = join5(projectDir, "package.json");
-  const hasPnpmLock = existsSync6(join5(projectDir, "pnpm-lock.yaml"));
-  const runner = hasPnpmLock ? "pnpm run" : "npm run";
-  if (existsSync6(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync4(pkgPath, "utf8"));
-      const scripts = pkg?.scripts;
-      if (scripts && typeof scripts === "object") {
-        if (typeof scripts.typecheck === "string" && scripts.typecheck.trim().length > 0) {
-          return `${runner} typecheck`;
-        }
-        if (typeof scripts.check === "string" && /\btsc\b/i.test(scripts.check)) {
-          return `${runner} check`;
-        }
-        if (typeof scripts.test === "string" && scripts.test.trim().length > 0 && !/\bwatch\b/i.test(scripts.test) && !/no test specified/i.test(scripts.test)) {
-          return hasPnpmLock ? "pnpm test" : "npm test";
-        }
-      }
-    } catch {
-    }
-  }
-  const tsconfigPath = join5(projectDir, "tsconfig.json");
-  const localTsc = join5(projectDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-  if (existsSync6(tsconfigPath) && existsSync6(localTsc)) {
-    return process.platform === "win32" ? `& "${localTsc}" --noEmit` : `"${localTsc}" --noEmit`;
-  }
-  return null;
-}
-
-// src/modules/shadow-verify/queue.ts
-import { existsSync as existsSync14, lstatSync as lstatSync7, mkdirSync as mkdirSync9, rmSync as rmSync10, unlinkSync as unlinkSync3, writeFileSync as writeFileSync9 } from "node:fs";
-import { dirname as dirname11, join as join16, resolve as resolve12 } from "node:path";
+// src/modules/shadow-verify/batch.ts
+import { existsSync as existsSync15, mkdirSync as mkdirSync10, rmSync as rmSync11, writeFileSync as writeFileSync10 } from "node:fs";
+import { dirname as dirname12, join as join17 } from "node:path";
 
 // src/modules/workspace/manager.ts
-import { copyFileSync as copyFileSync2, existsSync as existsSync13, lstatSync as lstatSync5, mkdirSync as mkdirSync8, readdirSync as readdirSync4, rmSync as rmSync9, unlinkSync as unlinkSync2 } from "node:fs";
-import { dirname as dirname9, join as join14, resolve as resolve10, win32 } from "node:path";
+import { copyFileSync as copyFileSync2, existsSync as existsSync12, lstatSync as lstatSync5, mkdirSync as mkdirSync8, readdirSync as readdirSync4, rmSync as rmSync9, unlinkSync as unlinkSync2 } from "node:fs";
+import { dirname as dirname9, join as join13, resolve as resolve10, win32 } from "node:path";
 
 // src/modules/workspace/git-local.ts
 import { execFile as execFile6 } from "node:child_process";
 import {
   copyFileSync,
-  existsSync as existsSync8,
+  existsSync as existsSync7,
   lstatSync as lstatSync2,
   mkdirSync as mkdirSync5,
   mkdtempSync,
-  readFileSync as readFileSync7,
+  readFileSync as readFileSync6,
   rmSync as rmSync5,
   statSync as statSync3,
   utimesSync,
   writeFileSync as writeFileSync5
 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname6, join as join8, resolve as resolve5 } from "node:path";
+import { dirname as dirname6, join as join7, resolve as resolve5 } from "node:path";
 
 // src/modules/workspace/lock.ts
-import { createHash, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash, randomBytes as randomBytes4 } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
   mkdirSync as mkdirSync3,
-  readFileSync as readFileSync5,
+  readFileSync as readFileSync4,
   readdirSync,
   renameSync as renameSync3,
   rmSync as rmSync3,
@@ -10902,7 +11551,7 @@ import {
   writeFileSync as writeFileSync3
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname4, isAbsolute as isAbsolute2, join as join6, relative, resolve as resolve4 } from "node:path";
+import { dirname as dirname4, isAbsolute as isAbsolute2, join as join5, relative, resolve as resolve4 } from "node:path";
 
 // src/modules/workspace/types.ts
 var SWARM_WORKTREE_DIR = ".dsh-swarm";
@@ -10935,12 +11584,12 @@ function resolveManagedWorktreeRoots(rootCwd) {
   const hash = createHash("sha256").update(resolvedRootCwd).digest("hex").slice(0, 16);
   return {
     rootCwd: resolvedRootCwd,
-    nativeWtRoot: join6(cacheBase, "dsh-swarm", "wt", hash)
+    nativeWtRoot: join5(cacheBase, "dsh-swarm", "wt", hash)
   };
 }
 function resolveWorktreesBaseDir(rootCwd) {
   const roots = resolveManagedWorktreeRoots(rootCwd);
-  return roots.nativeWtRoot !== null ? join6(roots.nativeWtRoot, WORKTREES_SUBDIR) : join6(roots.rootCwd, SWARM_WORKTREE_DIR, WORKTREES_SUBDIR);
+  return roots.nativeWtRoot !== null ? join5(roots.nativeWtRoot, WORKTREES_SUBDIR) : join5(roots.rootCwd, SWARM_WORKTREE_DIR, WORKTREES_SUBDIR);
 }
 async function withRepoLock(rootCwd, fn) {
   const key = cmpPath(resolve4(rootCwd));
@@ -10966,7 +11615,7 @@ function sha256Buffer(buf) {
 }
 function sha256File(filePath) {
   try {
-    return sha256Buffer(readFileSync5(filePath));
+    return sha256Buffer(readFileSync4(filePath));
   } catch {
     return void 0;
   }
@@ -11012,7 +11661,7 @@ function assertSafeLandId(landId) {
   }
 }
 function generateLandId() {
-  return `land-${Date.now()}-${randomBytes2(4).toString("hex")}`;
+  return `land-${Date.now()}-${randomBytes4(4).toString("hex")}`;
 }
 function normalizeRepoRelativePath(rootCwd, rawPath) {
   const trimmed = rawPath.trim();
@@ -11057,7 +11706,7 @@ function getFileMode(filePath) {
 }
 function writeFileAtomic(dstPath, buf, mode) {
   mkdirSync3(dirname4(dstPath), { recursive: true });
-  const tmpName = `${dstPath}.dsh-tmp-${process.pid}-${randomBytes2(4).toString("hex")}`;
+  const tmpName = `${dstPath}.dsh-tmp-${process.pid}-${randomBytes4(4).toString("hex")}`;
   let renamed = false;
   try {
     writeFileSync3(tmpName, buf);
@@ -11098,35 +11747,35 @@ function removeEmptyParentDirs(rootCwd, filePath) {
 }
 
 // src/modules/workspace/manifest.ts
-import { existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync6, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
-import { dirname as dirname5, join as join7 } from "node:path";
+import { existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { dirname as dirname5, join as join6 } from "node:path";
 function manifestPath(rootCwd, workerName) {
   assertSafeWorktreeName(workerName);
-  return join7(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_MANIFEST_PREFIX}${workerName}.json`);
+  return join6(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_MANIFEST_PREFIX}${workerName}.json`);
 }
 function baseSnapshotDir(rootCwd, workerName) {
   assertSafeWorktreeName(workerName);
-  return join7(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_BASE_PREFIX}${workerName}`);
+  return join6(rootCwd, SWARM_WORKTREE_DIR, `${UNTRACKED_BASE_PREFIX}${workerName}`);
 }
 function baseSnapshotFile(rootCwd, workerName, sha256) {
-  return join7(baseSnapshotDir(rootCwd, workerName), sha256);
+  return join6(baseSnapshotDir(rootCwd, workerName), sha256);
 }
 function slotRegistryPath(rootCwd) {
-  return join7(rootCwd, SWARM_WORKTREE_DIR, SLOT_REGISTRY_FILE);
+  return join6(rootCwd, SWARM_WORKTREE_DIR, SLOT_REGISTRY_FILE);
 }
 function rollbacksDir(rootCwd) {
-  return join7(rootCwd, SWARM_WORKTREE_DIR, ROLLBACKS_SUBDIR);
+  return join6(rootCwd, SWARM_WORKTREE_DIR, ROLLBACKS_SUBDIR);
 }
 function rollbackBundleDir(rootCwd, landId) {
   assertSafeLandId(landId);
-  return join7(rollbacksDir(rootCwd), landId);
+  return join6(rollbacksDir(rootCwd), landId);
 }
 function readUntrackedManifest(rootCwd, workerName) {
   if (!SAFE_WORKTREE_NAME_RE.test(workerName)) return void 0;
   const file = manifestPath(rootCwd, workerName);
-  if (!existsSync7(file)) return void 0;
+  if (!existsSync6(file)) return void 0;
   try {
-    return JSON.parse(readFileSync6(file, "utf8"));
+    return JSON.parse(readFileSync5(file, "utf8"));
   } catch {
     return void 0;
   }
@@ -11151,9 +11800,9 @@ function removeUntrackedManifest(rootCwd, workerName) {
 }
 function readSlotRegistry(rootCwd) {
   const file = slotRegistryPath(rootCwd);
-  if (!existsSync7(file)) return { slots: {} };
+  if (!existsSync6(file)) return { slots: {} };
   try {
-    const parsed = JSON.parse(readFileSync6(file, "utf8"));
+    const parsed = JSON.parse(readFileSync5(file, "utf8"));
     if (parsed && typeof parsed.slots === "object" && parsed.slots !== null) {
       return { slots: { ...parsed.slots } };
     }
@@ -11210,10 +11859,10 @@ function deleteSlotEntry(rootCwd, slotName) {
 }
 function readRollbackManifest(rootCwd, landId) {
   if (!SAFE_LAND_ID_RE.test(landId)) return void 0;
-  const file = join7(rollbackBundleDir(rootCwd, landId), "manifest.json");
-  if (!existsSync7(file)) return void 0;
+  const file = join6(rollbackBundleDir(rootCwd, landId), "manifest.json");
+  if (!existsSync6(file)) return void 0;
   try {
-    return JSON.parse(readFileSync6(file, "utf8"));
+    return JSON.parse(readFileSync5(file, "utf8"));
   } catch {
     return void 0;
   }
@@ -11221,7 +11870,7 @@ function readRollbackManifest(rootCwd, landId) {
 function writeRollbackManifest(rootCwd, manifest) {
   const dir = rollbackBundleDir(rootCwd, manifest.landId);
   mkdirSync4(dir, { recursive: true });
-  writeFileAtomic(join7(dir, "manifest.json"), Buffer.from(JSON.stringify(manifest, null, 2), "utf8"));
+  writeFileAtomic(join6(dir, "manifest.json"), Buffer.from(JSON.stringify(manifest, null, 2), "utf8"));
 }
 function toRollbackEntry(manifest) {
   return {
@@ -11235,7 +11884,7 @@ function toRollbackEntry(manifest) {
 }
 function listRollbackEntries(rootCwd) {
   const base = rollbacksDir(rootCwd);
-  if (!existsSync7(base)) return [];
+  if (!existsSync6(base)) return [];
   const out = [];
   for (const entry of readdirSync2(base, { withFileTypes: true })) {
     if (!entry.isDirectory() || !SAFE_LAND_ID_RE.test(entry.name)) continue;
@@ -11312,13 +11961,13 @@ async function runGitBinary(cwd, args, env) {
   });
 }
 async function withTempGitIndex(workspacePath, fn) {
-  const tmpDir = mkdtempSync(join8(tmpdir2(), "dsh-swarm-idx-"));
-  const tmpIndex = join8(tmpDir, "index");
+  const tmpDir = mkdtempSync(join7(tmpdir2(), "dsh-swarm-idx-"));
+  const tmpIndex = join7(tmpDir, "index");
   try {
     const idxRes = await runGit(workspacePath, ["rev-parse", "--git-path", "index"]);
     if (idxRes.code === 0 && idxRes.stdout.trim().length > 0) {
       const realIndexPath = resolve5(workspacePath, idxRes.stdout.trim());
-      if (existsSync8(realIndexPath)) {
+      if (existsSync7(realIndexPath)) {
         const realSt = statSync3(realIndexPath);
         copyFileSync(realIndexPath, tmpIndex);
         utimesSync(tmpIndex, realSt.atime, realSt.mtime);
@@ -11358,10 +12007,10 @@ async function ensureGitExclude(rootCwd) {
   const res = await runGit(rootCwd, ["rev-parse", "--git-common-dir"]);
   if (res.code !== 0) return;
   const gitCommonDir = resolve5(rootCwd, res.stdout.trim());
-  const infoDir = join8(gitCommonDir, "info");
-  const excludePath = join8(infoDir, "exclude");
+  const infoDir = join7(gitCommonDir, "info");
+  const excludePath = join7(infoDir, "exclude");
   mkdirSync5(infoDir, { recursive: true });
-  const existing = existsSync8(excludePath) ? readFileSync7(excludePath, "utf8") : "";
+  const existing = existsSync7(excludePath) ? readFileSync6(excludePath, "utf8") : "";
   const lines = existing.split(/\r?\n/).map((l) => l.trim());
   if (lines.includes(`${SWARM_WORKTREE_DIR}/`) || lines.includes(SWARM_WORKTREE_DIR)) return;
   const suffix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
@@ -11408,8 +12057,8 @@ async function copySmallUntrackedFiles(rootCwd, targetDir, onCopied) {
     const relPosix = toPosixRel(item);
     if (relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`) || relPosix === SWARM_WORKTREE_DIR) continue;
     if (relPosix === "node_modules" || relPosix.startsWith("node_modules/") || relPosix.includes("/node_modules/")) continue;
-    const srcFile = join8(rootCwd, item);
-    const dstFile = join8(targetDir, item);
+    const srcFile = join7(rootCwd, item);
+    const dstFile = join7(targetDir, item);
     try {
       const st = lstatSync2(srcFile);
       if (!st.isFile() || st.size > MAX_UNTRACKED_COPY_BYTES) continue;
@@ -11458,13 +12107,13 @@ async function inspectWorktreeChanges(rootCwd, workerName, workspacePath, explic
       if (relPosix === SWARM_WORKTREE_DIR || relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`)) continue;
       const initialHash = copiedHashes[relPosix];
       if (initialHash === void 0) {
-        if (manifest === void 0 && existsSync8(join8(rootCwd, item))) {
+        if (manifest === void 0 && existsSync7(join7(rootCwd, item))) {
           modifiedPreExisting.push(item);
         } else {
           brandNewToStage.push(item);
         }
       } else {
-        const currentWtHash = sha256File(join8(workspacePath, item));
+        const currentWtHash = sha256File(join7(workspacePath, item));
         if (currentWtHash !== void 0 && currentWtHash !== initialHash) {
           modifiedPreExisting.push(item);
         }
@@ -11487,10 +12136,10 @@ async function stageBrandNewInTempIndex(workspacePath, indexEnv, brandNewToStage
 }
 
 // src/modules/workspace/git-wsl.ts
-import { createHash as createHash2, randomBytes as randomBytes3 } from "node:crypto";
-import { lstatSync as lstatSync3, mkdtempSync as mkdtempSync2, readFileSync as readFileSync8, rmSync as rmSync6 } from "node:fs";
+import { createHash as createHash2, randomBytes as randomBytes5 } from "node:crypto";
+import { lstatSync as lstatSync3, mkdtempSync as mkdtempSync2, readFileSync as readFileSync7, rmSync as rmSync6 } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join9, resolve as resolve7 } from "node:path";
+import { join as join8, resolve as resolve7 } from "node:path";
 
 // src/modules/workspace/tar.ts
 import { chmodSync as chmodSync2, mkdirSync as mkdirSync6, writeFileSync as writeFileSync6 } from "node:fs";
@@ -11689,11 +12338,11 @@ async function collectSmallUntrackedEntries(rootCwd) {
   for (const raw of listRes.stdout.toString("utf8").split("\0").filter(Boolean)) {
     const safeRel = validateSafeArchiveRelPosix(raw);
     if (!safeRel) continue;
-    const abs = join9(rootCwd, safeRel);
+    const abs = join8(rootCwd, safeRel);
     try {
       const st = lstatSync3(abs);
       if (!st.isFile() || st.size > MAX_UNTRACKED_COPY_BYTES) continue;
-      const buf = readFileSync8(abs);
+      const buf = readFileSync7(abs);
       entries.push({ relPosix: safeRel, buf, mode: 420 });
       hashes[safeRel] = sha256Buffer(buf);
     } catch {
@@ -11736,9 +12385,9 @@ async function createWslExt4Worktree(params) {
     throw new Error("dsh-swarm: WSL2 裸仓探针返回缺少 CLEAN_ROOT 或 BARE");
   }
   if (!hasBase) {
-    const tmpRef = `refs/dsh-swarm/tmp-bundle-${randomBytes3(4).toString("hex")}`;
-    const bundleDir = mkdtempSync2(join9(tmpdir3(), "dsh-wsl-bundle-"));
-    const bundleWinPath = join9(bundleDir, "sync.bundle");
+    const tmpRef = `refs/dsh-swarm/tmp-bundle-${randomBytes5(4).toString("hex")}`;
+    const bundleDir = mkdtempSync2(join8(tmpdir3(), "dsh-wsl-bundle-"));
+    const bundleWinPath = join8(bundleDir, "sync.bundle");
     try {
       const upd = await runGitBinary(params.rootCwd, ["update-ref", tmpRef, baseSha]);
       if (upd.code !== 0) {
@@ -12085,9 +12734,9 @@ async function removeWslExt4Worktree(params) {
 }
 
 // src/modules/workspace/merge.ts
-import { existsSync as existsSync9, mkdtempSync as mkdtempSync3, readFileSync as readFileSync9, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync7 } from "node:fs";
+import { existsSync as existsSync8, mkdtempSync as mkdtempSync3, readFileSync as readFileSync8, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync7 } from "node:fs";
 import { tmpdir as tmpdir4 } from "node:os";
-import { join as join10 } from "node:path";
+import { join as join9 } from "node:path";
 function normalizeIncludeSet(rootCwd, includeFiles) {
   if (includeFiles === void 0) return { ok: true, set: void 0 };
   const set = /* @__PURE__ */ new Set();
@@ -12106,9 +12755,9 @@ async function mergeTextThreeWay(tmpDir, counter, relPosix, curBuf, baseBuf, wtB
   const wtLf = wtBuf.toString("utf8").replace(/\r\n/g, "\n");
   if (curLf === baseLf) return { ok: true, buf: wtBuf };
   if (curLf === wtLf) return { ok: true, buf: curBuf };
-  const curTmp = join10(tmpDir, `cur-${counter}`);
-  const baseTmp = join10(tmpDir, `base-${counter}`);
-  const wtTmp = join10(tmpDir, `wt-${counter}`);
+  const curTmp = join9(tmpDir, `cur-${counter}`);
+  const baseTmp = join9(tmpDir, `base-${counter}`);
+  const wtTmp = join9(tmpDir, `wt-${counter}`);
   writeFileSync7(curTmp, curLf, "utf8");
   writeFileSync7(baseTmp, baseLf, "utf8");
   writeFileSync7(wtTmp, wtLf, "utf8");
@@ -12150,15 +12799,15 @@ function rewriteNoIndexDiffHeaders(rawDiff, relPosix) {
   }).join("\n");
 }
 async function planDeleteOp(baseRepoCwd, baseSha, targetDir, oldPosix, relPosix) {
-  const dstPath = join10(targetDir, relPosix);
-  if (!existsSync9(dstPath)) return { ok: true, shouldDelete: false };
+  const dstPath = join9(targetDir, relPosix);
+  if (!existsSync8(dstPath)) return { ok: true, shouldDelete: false };
   const baseShow = await runGitBinary(baseRepoCwd, ["show", `${baseSha}:${oldPosix}`]);
   if (baseShow.code !== 0) {
     return { ok: false, summary: `删除冲突：${oldPosix}`, conflict: `删除冲突：无法读取基准文件 ${oldPosix}` };
   }
   let curBuf;
   try {
-    curBuf = readFileSync9(dstPath);
+    curBuf = readFileSync8(dstPath);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, summary: `删除冲突：${relPosix}`, conflict: `无法读取主工作树文件 ${relPosix}：${msg}` };
@@ -12169,8 +12818,8 @@ async function planDeleteOp(baseRepoCwd, baseSha, targetDir, oldPosix, relPosix)
   return { ok: true, shouldDelete: true };
 }
 async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix, wtBuf, wtMode, initialHash, tmpDir, nextCounter, writes, appliedSet, missingHashReject) {
-  const dstPath = join10(targetDir, relPosix);
-  if (!existsSync9(dstPath)) {
+  const dstPath = join9(targetDir, relPosix);
+  if (!existsSync8(dstPath)) {
     if (initialHash !== void 0) {
       return { ok: false, summary: `未跟踪文件并发冲突：${relPosix}`, conflict: `3-way 合并冲突：主工作树已删除 ${relPosix}，而工作树修改了它` };
     }
@@ -12183,7 +12832,7 @@ async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix,
     if (!statSync4(dstPath).isFile()) {
       return { ok: false, summary: `类型冲突：${relPosix}`, conflict: `主工作树路径 ${relPosix} 不是常规文件` };
     }
-    curBuf = readFileSync9(dstPath);
+    curBuf = readFileSync8(dstPath);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, summary: `读取主工作树未跟踪文件失败：${relPosix}`, conflict: `无法读取主工作树文件 ${relPosix}：${msg}` };
@@ -12198,10 +12847,10 @@ async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix,
     return { ok: false, summary: `未跟踪文件并发冲突：${relPosix}`, conflict: `并发修改冲突 (${relPosix})：缺少初始未跟踪基准哈希，拒绝盲目覆盖主工作树` };
   }
   const snapPath = initialHash ? baseSnapshotFile(rootCwd, workerName, initialHash) : "";
-  if (!snapPath || !existsSync9(snapPath)) {
+  if (!snapPath || !existsSync8(snapPath)) {
     return { ok: false, summary: `未跟踪文件并发冲突：${relPosix}`, conflict: `并发修改冲突 (${relPosix})：主工作树与工作树均修改了该未跟踪文件，且缺少基准快照` };
   }
-  const baseBuf = readFileSync9(snapPath);
+  const baseBuf = readFileSync8(snapPath);
   if (isBinaryBuffer(curBuf) || isBinaryBuffer(baseBuf) || isBinaryBuffer(wtBuf)) {
     return { ok: false, summary: `二进制未跟踪文件并发冲突：${relPosix}`, conflict: `二进制文件 3-way 合并冲突 (${relPosix})` };
   }
@@ -12212,15 +12861,15 @@ async function planModifiedPreExisting(rootCwd, targetDir, workerName, relPosix,
   return { ok: true };
 }
 async function planWriteOp(baseRepoCwd, baseSha, targetDir, workerName, opCode, oldPosix, relPosix, wtBuf, wtMode, includeSet, tmpDir, nextCounter, writes, deletes, appliedSet, onRenameDeleteOld, labelPrefix = "") {
-  const dstPath = join10(targetDir, relPosix);
-  if (opCode === "A" && !existsSync9(dstPath)) {
+  const dstPath = join9(targetDir, relPosix);
+  if (opCode === "A" && !existsSync8(dstPath)) {
     writes.set(relPosix, { buf: wtBuf, mode: wtMode });
     appliedSet.add(relPosix);
     return { ok: true };
   }
-  const oldDstPath = join10(targetDir, oldPosix);
-  const curSrcPath = existsSync9(dstPath) ? dstPath : opCode === "R" && existsSync9(oldDstPath) ? oldDstPath : dstPath;
-  const curExists = existsSync9(curSrcPath);
+  const oldDstPath = join9(targetDir, oldPosix);
+  const curSrcPath = existsSync8(dstPath) ? dstPath : opCode === "R" && existsSync8(oldDstPath) ? oldDstPath : dstPath;
+  const curExists = existsSync8(curSrcPath);
   if (opCode !== "A" && !curExists) {
     return {
       ok: false,
@@ -12234,14 +12883,14 @@ async function planWriteOp(baseRepoCwd, baseSha, targetDir, workerName, opCode, 
       if (!statSync4(curSrcPath).isFile()) {
         return { ok: false, summary: `类型冲突：${relPosix}`, conflict: `主工作树路径 ${relPosix} 不是常规文件` };
       }
-      curBuf = readFileSync9(curSrcPath);
+      curBuf = readFileSync8(curSrcPath);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, summary: `读取主工作树文件失败：${relPosix}`, conflict: `无法读取主工作树文件 ${relPosix}：${msg}` };
     }
   }
   if (curExists && curBuf.equals(wtBuf)) {
-    if (opCode === "R" && oldPosix !== relPosix && (includeSet === void 0 || includeSet.has(oldPosix)) && existsSync9(oldDstPath)) {
+    if (opCode === "R" && oldPosix !== relPosix && (includeSet === void 0 || includeSet.has(oldPosix)) && existsSync8(oldDstPath)) {
       deletes.push(oldPosix);
       appliedSet.add(oldPosix);
       onRenameDeleteOld?.(oldPosix);
@@ -12255,7 +12904,7 @@ async function planWriteOp(baseRepoCwd, baseSha, targetDir, workerName, opCode, 
   }
   const isBinary = isBinaryBuffer(curBuf) || isBinaryBuffer(baseBuf) || isBinaryBuffer(wtBuf);
   if (!isBinary) {
-    if (existsSync9(dstPath) && buffersMatchContent(curBuf, baseBuf)) {
+    if (existsSync8(dstPath) && buffersMatchContent(curBuf, baseBuf)) {
       writes.set(relPosix, { buf: wtBuf, mode: wtMode });
       appliedSet.add(relPosix);
     } else if (curExists && buffersMatchContent(curBuf, wtBuf)) {
@@ -12265,13 +12914,13 @@ async function planWriteOp(baseRepoCwd, baseSha, targetDir, workerName, opCode, 
       writes.set(relPosix, { buf: merged.buf, mode: getFileMode(curSrcPath) ?? wtMode });
       appliedSet.add(relPosix);
     }
-  } else if (existsSync9(dstPath) && curBuf.equals(baseBuf)) {
+  } else if (existsSync8(dstPath) && curBuf.equals(baseBuf)) {
     writes.set(relPosix, { buf: wtBuf, mode: wtMode });
     appliedSet.add(relPosix);
   } else {
     return { ok: false, summary: `二进制文件合并冲突：${relPosix}`, conflict: `二进制文件 3-way 合并冲突 (${relPosix})` };
   }
-  if (opCode === "R" && oldPosix !== relPosix && (includeSet === void 0 || includeSet.has(oldPosix)) && existsSync9(oldDstPath)) {
+  if (opCode === "R" && oldPosix !== relPosix && (includeSet === void 0 || includeSet.has(oldPosix)) && existsSync8(oldDstPath)) {
     deletes.push(oldPosix);
     appliedSet.add(oldPosix);
     onRenameDeleteOld?.(oldPosix);
@@ -12289,8 +12938,8 @@ async function computeWslMergePlan(rootCwd, targetDir, workerName, wslHandle, ma
   if (includeSet !== void 0 && includeSet.size === 0) {
     return { ok: true, baseSha, writes: /* @__PURE__ */ new Map(), deletes: [], appliedFiles: [], wtHashes: {} };
   }
-  const stagingDir = mkdtempSync3(join10(tmpdir4(), "dsh-wsl-stage-"));
-  const tmpDir = mkdtempSync3(join10(tmpdir4(), "dsh-swarm-merge-"));
+  const stagingDir = mkdtempSync3(join9(tmpdir4(), "dsh-wsl-stage-"));
+  const tmpDir = mkdtempSync3(join9(tmpdir4(), "dsh-swarm-merge-"));
   const writes = /* @__PURE__ */ new Map();
   const deletes = [];
   const appliedSet = /* @__PURE__ */ new Set();
@@ -12326,10 +12975,10 @@ async function computeWslMergePlan(rootCwd, targetDir, workerName, wslHandle, ma
         }
         continue;
       }
-      const stagedFile = join10(stagingDir, relPosix);
+      const stagedFile = join9(stagingDir, relPosix);
       let wtBuf;
       try {
-        wtBuf = readFileSync9(stagedFile);
+        wtBuf = readFileSync8(stagedFile);
       } catch {
         return { ok: false, summary: `读取 WSL2 暂存文件失败：${relPosix}`, conflict: `无法读取暂存文件 ${relPosix}` };
       }
@@ -12379,7 +13028,7 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
       const msg = nsRes.stderr.trim() || "git diff --name-status failed";
       return { ok: false, summary: `读取工作树变更清单失败：${msg}`, conflict: msg };
     }
-    const tmpDir = mkdtempSync3(join10(tmpdir4(), "dsh-swarm-merge-"));
+    const tmpDir = mkdtempSync3(join9(tmpdir4(), "dsh-swarm-merge-"));
     const writes = /* @__PURE__ */ new Map();
     const deletes = [];
     const appliedSet = /* @__PURE__ */ new Set();
@@ -12417,10 +13066,10 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
           }
           continue;
         }
-        const wtFilePath = join10(workspacePath, relPosix);
+        const wtFilePath = join9(workspacePath, relPosix);
         let wtBuf;
         try {
-          wtBuf = readFileSync9(wtFilePath);
+          wtBuf = readFileSync8(wtFilePath);
         } catch {
           return { ok: false, summary: `读取工作树文件失败：${relPosix}`, conflict: `无法读取工作树文件 ${relPosix}` };
         }
@@ -12430,10 +13079,10 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
       for (const relItem of prep.modifiedPreExisting) {
         const relPosix = toPosixRel(relItem);
         if (includeSet !== void 0 && !includeSet.has(relPosix)) continue;
-        const wtFilePath = join10(workspacePath, relItem);
+        const wtFilePath = join9(workspacePath, relItem);
         let wtBuf;
         try {
-          wtBuf = readFileSync9(wtFilePath);
+          wtBuf = readFileSync8(wtFilePath);
         } catch {
           return { ok: false, summary: `读取工作树未跟踪文件失败：${relPosix}`, conflict: `无法读取工作树文件 ${relPosix}` };
         }
@@ -12452,14 +13101,14 @@ async function computeMergePlan(rootCwd, targetDir, workerName, workspacePath, e
 
 // src/modules/workspace/node-modules.ts
 import {
-  existsSync as existsSync10,
+  existsSync as existsSync9,
   lstatSync as lstatSync4,
   readdirSync as readdirSync3,
   rmdirSync as rmdirSync2,
   symlinkSync,
   unlinkSync
 } from "node:fs";
-import { dirname as dirname8, join as join11, resolve as resolve8 } from "node:path";
+import { dirname as dirname8, join as join10, resolve as resolve8 } from "node:path";
 var PLATFORM_BINARY_PKG_RE = /^(win32|linux|darwin|freebsd|android|sunos|openbsd|netbsd)-(x64|arm64|ia32|arm|ppc64|s390x|loong64|riscv64)/i;
 var SKIP_SCAN_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
@@ -12478,8 +13127,8 @@ function isNodeModulesPlatformCompatible(nmDir) {
   const targetTriple = `${process.platform}-${process.arch}`.toLowerCase();
   const nativeScopes = ["@esbuild", "@swc", "@rollup"];
   for (const scope of nativeScopes) {
-    const scopeDir = join11(nmDir, scope);
-    if (!existsSync10(scopeDir)) continue;
+    const scopeDir = join10(nmDir, scope);
+    if (!existsSync9(scopeDir)) continue;
     let entries;
     try {
       entries = readdirSync3(scopeDir);
@@ -12496,7 +13145,7 @@ function isNodeModulesPlatformCompatible(nmDir) {
 function discoverNodeModulesDirs(rootCwd, maxDepth = MAX_NODE_MODULES_DEPTH) {
   const found = [];
   const walk = (dir, relPrefix, depth) => {
-    if (existsSync10(join11(dir, "node_modules"))) {
+    if (existsSync9(join10(dir, "node_modules"))) {
       found.push(relPrefix ? `${relPrefix}/node_modules` : "node_modules");
     }
     if (depth >= maxDepth) return;
@@ -12508,7 +13157,7 @@ function discoverNodeModulesDirs(rootCwd, maxDepth = MAX_NODE_MODULES_DEPTH) {
     }
     for (const entryName of entries) {
       if (SKIP_SCAN_DIRS.has(entryName)) continue;
-      const fullPath = join11(dir, entryName);
+      const fullPath = join10(dir, entryName);
       let st;
       try {
         st = lstatSync4(fullPath);
@@ -12527,10 +13176,10 @@ function linkCompatibleNodeModules(rootCwd, targetDir) {
   const linkType = process.platform === "win32" ? "junction" : "dir";
   const nmDirs = discoverNodeModulesDirs(rootCwd, MAX_NODE_MODULES_DEPTH);
   for (const relNm of nmDirs) {
-    const srcNm = join11(rootCwd, relNm);
+    const srcNm = join10(rootCwd, relNm);
     if (!isNodeModulesPlatformCompatible(srcNm)) continue;
-    const dstNm = join11(targetDir, relNm);
-    if (!existsSync10(dirname8(dstNm)) || lstatExists(dstNm)) continue;
+    const dstNm = join10(targetDir, relNm);
+    if (!existsSync9(dirname8(dstNm)) || lstatExists(dstNm)) continue;
     try {
       symlinkSync(srcNm, dstNm, linkType);
       links.push({ relPath: toPosixRel(relNm), target: srcNm, type: linkType });
@@ -12563,7 +13212,7 @@ function findShallowNodeModulesLinks(targetDir, maxDepth = MAX_NODE_MODULES_DEPT
   const found = [];
   const walk = (dir, relPrefix, depth) => {
     try {
-      if (lstatSync4(join11(dir, "node_modules")).isSymbolicLink()) {
+      if (lstatSync4(join10(dir, "node_modules")).isSymbolicLink()) {
         found.push(relPrefix ? `${relPrefix}/node_modules` : "node_modules");
       }
     } catch {
@@ -12577,7 +13226,7 @@ function findShallowNodeModulesLinks(targetDir, maxDepth = MAX_NODE_MODULES_DEPT
     }
     for (const entryName of entries) {
       if (entryName === "node_modules" || entryName === ".git" || entryName === SWARM_WORKTREE_DIR) continue;
-      const fullPath = join11(dir, entryName);
+      const fullPath = join10(dir, entryName);
       let st;
       try {
         st = lstatSync4(fullPath);
@@ -12613,8 +13262,8 @@ function unlinkAllWorktreeLinks(targetDir, recordedLinks) {
 }
 
 // src/modules/workspace/preview.ts
-import { existsSync as existsSync11, readFileSync as readFileSync10 } from "node:fs";
-import { join as join12, resolve as resolve9 } from "node:path";
+import { existsSync as existsSync10, readFileSync as readFileSync9 } from "node:fs";
+import { join as join11, resolve as resolve9 } from "node:path";
 function emptyPreviewFailure(workerName, baseSha, summary, conflict) {
   return {
     ok: false,
@@ -12666,7 +13315,7 @@ async function executePreviewLand(rootCwd, workerName, workspacePath, explicitBa
     }
     return wslPreview;
   }
-  if (cmpPath(resolve9(rootCwd)) === cmpPath(resolve9(workspacePath)) || !existsSync11(workspacePath)) {
+  if (cmpPath(resolve9(rootCwd)) === cmpPath(resolve9(workspacePath)) || !existsSync10(workspacePath)) {
     return {
       ok: true,
       workerName,
@@ -12745,7 +13394,7 @@ async function executePreviewLand(rootCwd, workerName, workspacePath, explicitBa
     for (const relItem of prep.modifiedPreExisting) {
       const posix = toPosixRel(relItem);
       if (includeSet !== void 0 && !includeSet.has(posix)) continue;
-      const isMod = existsSync11(join12(rootCwd, relItem));
+      const isMod = existsSync10(join11(rootCwd, relItem));
       if (isMod) modifiedSet.add(posix);
       else addedSet.add(posix);
       pushEntry(isMod ? "M" : "A", posix);
@@ -12806,16 +13455,16 @@ async function executeGetFileDiff(rootCwd, workerName, workspacePath, filePath, 
       filePath: relPosix
     });
   }
-  if (cmpPath(resolve9(rootCwd)) === cmpPath(resolve9(workspacePath)) || !existsSync11(workspacePath)) {
+  if (cmpPath(resolve9(rootCwd)) === cmpPath(resolve9(workspacePath)) || !existsSync10(workspacePath)) {
     return { ok: false, workerName, filePath: relPosix, diff: "", truncated: false, error: `工作树 ${workerName} 不存在或运行于 inherit 共享目录` };
   }
   const prep = await inspectWorktreeChanges(rootCwd, workerName, workspacePath, explicitBaseSha);
   if (!prep.ok) return { ok: false, workerName, filePath: relPosix, diff: "", truncated: false, error: prep.conflict };
   if (prep.modifiedPreExisting.some((p) => toPosixRel(p) === relPosix)) {
-    const wtFile = join12(workspacePath, relPosix);
+    const wtFile = join11(workspacePath, relPosix);
     const initialHash = prep.manifest?.files[relPosix];
     const snapPath = initialHash !== void 0 ? baseSnapshotFile(rootCwd, workerName, initialHash) : "";
-    const basePath = snapPath && existsSync11(snapPath) ? snapPath : existsSync11(join12(rootCwd, relPosix)) ? join12(rootCwd, relPosix) : "";
+    const basePath = snapPath && existsSync10(snapPath) ? snapPath : existsSync10(join11(rootCwd, relPosix)) ? join11(rootCwd, relPosix) : "";
     if (!basePath) {
       return { ok: false, workerName, filePath: relPosix, diff: "", truncated: false, error: `缺少基准快照，无法计算未跟踪文件 ${relPosix} 的差异` };
     }
@@ -12867,7 +13516,7 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
   }
   const slotName = manifest?.slotName ?? findSlotForWorker(rootCwd, workerName);
   const resolvedWt = workspacePath ? resolve9(workspacePath) : manifest?.workspacePath ? resolve9(manifest.workspacePath) : resolve9(resolveWorktreesBaseDir(rootCwd), slotName ?? workerName);
-  if (cmpPath(resolvedRoot) === cmpPath(resolvedWt) || !existsSync11(resolvedWt)) {
+  if (cmpPath(resolvedRoot) === cmpPath(resolvedWt) || !existsSync10(resolvedWt)) {
     return { hasChanges: false, files: [] };
   }
   const prep = await inspectWorktreeChanges(rootCwd, workerName, resolvedWt, explicitBaseSha);
@@ -12884,40 +13533,40 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
       const oldPosix = toPosixRel(op.oldPath);
       if (relPosix === SWARM_WORKTREE_DIR || relPosix.startsWith(`${SWARM_WORKTREE_DIR}/`)) continue;
       if (relPosix === "node_modules" || relPosix.startsWith("node_modules/") || relPosix.includes("/node_modules/")) continue;
-      const rootDst = join12(resolvedRoot, relPosix);
-      const wtFile = join12(resolvedWt, relPosix);
+      const rootDst = join11(resolvedRoot, relPosix);
+      const wtFile = join11(resolvedWt, relPosix);
       if (op.code === "D") {
         if (landedWtHashes[relPosix] === "DELETED") continue;
-        if (existsSync11(rootDst)) unlanded.add(relPosix);
+        if (existsSync10(rootDst)) unlanded.add(relPosix);
         continue;
       }
       const wtSig = sha256File(wtFile);
       if (wtSig !== void 0 && landedWtHashes[relPosix] === wtSig) continue;
-      if (!existsSync11(rootDst)) {
+      if (!existsSync10(rootDst)) {
         unlanded.add(relPosix);
         continue;
       }
       try {
-        if (!buffersMatchContent(readFileSync10(wtFile), readFileSync10(rootDst))) unlanded.add(relPosix);
+        if (!buffersMatchContent(readFileSync9(wtFile), readFileSync9(rootDst))) unlanded.add(relPosix);
       } catch {
         unlanded.add(relPosix);
       }
-      if (op.code === "R" && oldPosix !== relPosix && landedWtHashes[oldPosix] !== "DELETED" && existsSync11(join12(resolvedRoot, oldPosix))) {
+      if (op.code === "R" && oldPosix !== relPosix && landedWtHashes[oldPosix] !== "DELETED" && existsSync10(join11(resolvedRoot, oldPosix))) {
         unlanded.add(oldPosix);
       }
     }
     for (const relItem of prep.modifiedPreExisting) {
       const relPosix = toPosixRel(relItem);
-      const rootDst = join12(resolvedRoot, relItem);
-      const wtFile = join12(resolvedWt, relItem);
+      const rootDst = join11(resolvedRoot, relItem);
+      const wtFile = join11(resolvedWt, relItem);
       const wtSig = sha256File(wtFile);
       if (wtSig !== void 0 && landedWtHashes[relPosix] === wtSig) continue;
-      if (!existsSync11(rootDst)) {
+      if (!existsSync10(rootDst)) {
         unlanded.add(relPosix);
         continue;
       }
       try {
-        if (!buffersMatchContent(readFileSync10(wtFile), readFileSync10(rootDst))) unlanded.add(relPosix);
+        if (!buffersMatchContent(readFileSync9(wtFile), readFileSync9(rootDst))) unlanded.add(relPosix);
       } catch {
         unlanded.add(relPosix);
       }
@@ -12928,12 +13577,12 @@ async function executeHasUnlandedChanges(rootCwd, workerName, workspacePath, exp
 }
 
 // src/modules/workspace/rollback.ts
-import { existsSync as existsSync12, mkdirSync as mkdirSync7, readFileSync as readFileSync11, rmSync as rmSync8, writeFileSync as writeFileSync8 } from "node:fs";
-import { join as join13 } from "node:path";
+import { existsSync as existsSync11, mkdirSync as mkdirSync7, readFileSync as readFileSync10, rmSync as rmSync8, writeFileSync as writeFileSync8 } from "node:fs";
+import { join as join12 } from "node:path";
 function restoreBundleEntries(rootCwd, bundleDir, entries) {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
-    const dstPath = join13(rootCwd, entry.relPath);
+    const dstPath = join12(rootCwd, entry.relPath);
     try {
       if (!entry.existed) {
         if (lstatExists(dstPath)) {
@@ -12941,9 +13590,9 @@ function restoreBundleEntries(rootCwd, bundleDir, entries) {
           removeEmptyParentDirs(rootCwd, dstPath);
         }
       } else if (entry.backupFile) {
-        const bakPath = join13(bundleDir, entry.backupFile);
-        if (existsSync12(bakPath)) {
-          writeFileAtomic(dstPath, readFileSync11(bakPath), entry.mode);
+        const bakPath = join12(bundleDir, entry.backupFile);
+        if (existsSync11(bakPath)) {
+          writeFileAtomic(dstPath, readFileSync10(bakPath), entry.mode);
         }
       }
     } catch {
@@ -12960,7 +13609,7 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
   const deleteSet = new Set(plan.deletes);
   const wtHashes = {};
   for (const [relPosix] of plannedWriteList) {
-    const wtHash = plan.wtHashes?.[relPosix] ?? (isWslRemote ? void 0 : sha256File(join13(workspacePath, relPosix)));
+    const wtHash = plan.wtHashes?.[relPosix] ?? (isWslRemote ? void 0 : sha256File(join12(workspacePath, relPosix)));
     if (wtHash !== void 0) wtHashes[relPosix] = wtHash;
   }
   for (const relPosix of deleteSet) {
@@ -12970,12 +13619,12 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
     let backupIdx = 0;
     const recordOriginal = (relPosix, deletedByLand, landedBuf) => {
       const safeRel = normalizeRepoRelativePath(rootCwd, relPosix);
-      const dstPath = join13(rootCwd, safeRel);
-      if (existsSync12(dstPath)) {
-        const origBuf = readFileSync11(dstPath);
+      const dstPath = join12(rootCwd, safeRel);
+      if (existsSync11(dstPath)) {
+        const origBuf = readFileSync10(dstPath);
         const backupFile = `${backupIdx}.bak`;
         backupIdx += 1;
-        writeFileSync8(join13(bundleDir, backupFile), origBuf);
+        writeFileSync8(join12(bundleDir, backupFile), origBuf);
         bundleEntries.push({
           relPath: safeRel,
           existed: true,
@@ -13029,14 +13678,14 @@ function commitTransactionalLand(rootCwd, workerName, workspacePath, isWslRemote
     for (const [relPosix, write] of plannedWriteList) {
       const rec = entryByPath.get(relPosix);
       if (rec) touched.push(rec);
-      writeFileAtomic(join13(rootCwd, relPosix), write.buf, write.mode);
+      writeFileAtomic(join12(rootCwd, relPosix), write.buf, write.mode);
     }
     for (const relPosix of deleteSet) {
       if (plan.writes.has(relPosix)) continue;
-      const dstPath = join13(rootCwd, relPosix);
+      const dstPath = join12(rootCwd, relPosix);
       const rec = entryByPath.get(relPosix);
       if (rec) touched.push(rec);
-      if (existsSync12(dstPath)) {
+      if (existsSync11(dstPath)) {
         rmSync8(dstPath, { force: true });
         removeEmptyParentDirs(rootCwd, dstPath);
       }
@@ -13104,20 +13753,20 @@ function executeRollbackLand(rootCwd, landId) {
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err), "回滚包路径校验失败：");
     }
-    const dstPath = join13(rootCwd, safeRel);
+    const dstPath = join12(rootCwd, safeRel);
     if (!entry.existed) {
-      if (existsSync12(dstPath) && entry.landedSha256 !== void 0 && sha256File(dstPath) !== entry.landedSha256) {
+      if (existsSync11(dstPath) && entry.landedSha256 !== void 0 && sha256File(dstPath) !== entry.landedSha256) {
         return fail(`文件 ${safeRel} 在合入后已被修改，拒绝覆盖/删除以防破坏其他变更`);
       }
     } else {
-      if (!entry.backupFile || !SAFE_BACKUP_FILE_RE.test(entry.backupFile) || !existsSync12(join13(bundleDir, entry.backupFile))) {
+      if (!entry.backupFile || !SAFE_BACKUP_FILE_RE.test(entry.backupFile) || !existsSync11(join12(bundleDir, entry.backupFile))) {
         return fail(`回滚备份文件缺失或非法：${safeRel}`);
       }
       if (entry.deletedByLand) {
-        if (existsSync12(dstPath) && sha256File(dstPath) !== entry.originalSha256) {
+        if (existsSync11(dstPath) && sha256File(dstPath) !== entry.originalSha256) {
           return fail(`文件 ${safeRel} 在删除后已被重新创建并修改，拒绝覆盖`);
         }
-      } else if (!existsSync12(dstPath)) {
+      } else if (!existsSync11(dstPath)) {
         return fail(`文件 ${safeRel} 在合入后已被删除，拒绝盲目恢复`);
       } else if (entry.landedSha256 !== void 0) {
         const curHash = sha256File(dstPath);
@@ -13132,15 +13781,15 @@ function executeRollbackLand(rootCwd, landId) {
   try {
     for (let i = manifest.entries.length - 1; i >= 0; i -= 1) {
       const entry = manifest.entries[i];
-      const dstPath = join13(rootCwd, entry.relPath);
+      const dstPath = join12(rootCwd, entry.relPath);
       if (!entry.existed) {
-        if (existsSync12(dstPath)) {
+        if (existsSync11(dstPath)) {
           rmSync8(dstPath, { force: true });
           removeEmptyParentDirs(rootCwd, dstPath);
           removedFiles.push(entry.relPath);
         }
       } else if (entry.backupFile) {
-        writeFileAtomic(dstPath, readFileSync11(join13(bundleDir, entry.backupFile)), entry.mode);
+        writeFileAtomic(dstPath, readFileSync10(join12(bundleDir, entry.backupFile)), entry.mode);
         restoredFiles.push(entry.relPath);
       }
     }
@@ -13230,106 +13879,117 @@ var SwarmWorktreeManager = class {
         };
       }
       if (options.agentEnv === "wsl" && process.platform === "win32") {
-        return this.createWslMirrorUnlocked(rootCwd, workerName, check.headSha, options);
+        const wslRes = await this.createWslMirrorUnlocked(rootCwd, workerName, check.headSha, options);
+        if (wslRes.workspaceMode === "tree") return wslRes;
+        const hostRes = await this.createLocalTreeUnlocked(rootCwd, workerName, check.headSha, options);
+        const wslReason = wslRes.fallbackReason ?? "WSL2 ext4 worktree 创建失败";
+        return {
+          ...hostRes,
+          ...hostRes.workspaceMode === "tree" ? { agentEnv: "host" } : {},
+          fallbackReason: hostRes.fallbackReason ? `${wslReason}；宿主隔离工作树回退亦失败：${hostRes.fallbackReason}` : `${wslReason}，已自动回退至宿主机隔离工作树`
+        };
       }
-      const worktreesDir = resolveWorktreesBaseDir(rootCwd);
-      const useSlotPool = (options.useSlotPool ?? this.defaultUseSlotPool) && process.platform === "win32";
-      let slotName;
-      let dirName = workerName;
-      if (useSlotPool) {
-        const allocated = allocateSlot(rootCwd, workerName, this.maxSlots);
-        if (allocated === null) {
-          return {
-            workspaceMode: "inherit",
-            workspacePath: rootCwd,
-            fallbackReason: `Windows worktree 槽位池已满（maxSlots=${this.maxSlots}），已降级为 inherit`
-          };
-        }
-        slotName = allocated;
-        dirName = allocated;
-      }
-      const wtPath = resolve10(worktreesDir, dirName);
-      if (!isInsideRoot(wtPath, worktreesDir) || cmpPath(wtPath) === cmpPath(worktreesDir)) {
-        if (slotName) releaseSlot2(rootCwd, slotName, workerName);
-        throw new Error(`dsh-swarm: 工作树路径越界 "${dirName}"`);
-      }
-      let worktreeAdded = false;
-      let reusedExistingSlot = false;
-      try {
-        await ensureGitExclude(rootCwd);
-        const snap = await snapshotTrackedWorkingTree(rootCwd, check.headSha);
-        if (!snap.ok) {
-          if (slotName) releaseSlot2(rootCwd, slotName, workerName);
-          return { workspaceMode: "inherit", workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` };
-        }
-        const baseSha = snap.baseSha;
-        mkdirSync8(dirname9(wtPath), { recursive: true });
-        if (slotName && lstatExists(wtPath) && existsSync13(join14(wtPath, ".git"))) {
-          unlinkAllWorktreeLinks(wtPath);
-          const resetRes = await runGit(wtPath, ["checkout", "--detach", "--force", baseSha]);
-          const cleanRes = resetRes.code === 0 ? await runGit(wtPath, ["clean", "-fd"]) : resetRes;
-          if (resetRes.code === 0 && cleanRes.code === 0) {
-            worktreeAdded = true;
-            reusedExistingSlot = true;
-          }
-        }
-        if (!reusedExistingSlot) {
-          if (lstatExists(wtPath)) {
-            await this.removeTreeUnlocked(rootCwd, wtPath, workerName, { forceDeleteSlotDir: true });
-          }
-          await runGit(rootCwd, ["worktree", "prune"]);
-          const add = await runGit(rootCwd, ["worktree", "add", "--detach", wtPath, baseSha]);
-          if (add.code !== 0) {
-            if (slotName) releaseSlot2(rootCwd, slotName, workerName);
-            return {
-              workspaceMode: "inherit",
-              workspacePath: rootCwd,
-              fallbackReason: `git worktree add 失败，已降级为 inherit：${add.stderr.trim()}`
-            };
-          }
-          worktreeAdded = true;
-        }
-        const snapDir = baseSnapshotDir(rootCwd, workerName);
-        if (lstatExists(snapDir)) rmSync9(snapDir, { recursive: true, force: true });
-        const copiedFiles = await copySmallUntrackedFiles(rootCwd, wtPath, (_relPosix, dstFile, hash) => {
-          try {
-            const snapFile = baseSnapshotFile(rootCwd, workerName, hash);
-            if (!existsSync13(snapFile)) {
-              mkdirSync8(snapDir, { recursive: true });
-              copyFileSync2(dstFile, snapFile);
-            }
-          } catch {
-          }
-        });
-        const links = linkCompatibleNodeModules(rootCwd, wtPath);
-        writeUntrackedManifest(rootCwd, workerName, {
-          baseSha,
-          files: copiedFiles,
-          links,
-          ...slotName ? { slotName } : {},
-          workspacePath: wtPath
-        });
-        return { workspaceMode: "tree", workspacePath: wtPath, baseSha, ...slotName ? { slotName } : {} };
-      } catch (error) {
-        if (worktreeAdded || lstatExists(wtPath)) {
-          await this.removeTreeUnlocked(rootCwd, wtPath, workerName).catch(() => {
-          });
-        }
-        if (slotName) releaseSlot2(rootCwd, slotName, workerName);
+      return this.createLocalTreeUnlocked(rootCwd, workerName, check.headSha, options);
+    });
+  }
+  async createLocalTreeUnlocked(rootCwd, workerName, headSha, options) {
+    const worktreesDir = resolveWorktreesBaseDir(rootCwd);
+    const useSlotPool = (options.useSlotPool ?? this.defaultUseSlotPool) && process.platform === "win32";
+    let slotName;
+    let dirName = workerName;
+    if (useSlotPool) {
+      const allocated = allocateSlot(rootCwd, workerName, this.maxSlots);
+      if (allocated === null) {
         return {
           workspaceMode: "inherit",
           workspacePath: rootCwd,
-          fallbackReason: `创建 Git worktree 异常，已降级为 inherit：${error instanceof Error ? error.message : String(error)}`
+          fallbackReason: `Windows worktree 槽位池已满（maxSlots=${this.maxSlots}），已降级为 inherit`
         };
       }
-    });
+      slotName = allocated;
+      dirName = allocated;
+    }
+    const wtPath = resolve10(worktreesDir, dirName);
+    if (!isInsideRoot(wtPath, worktreesDir) || cmpPath(wtPath) === cmpPath(worktreesDir)) {
+      if (slotName) releaseSlot2(rootCwd, slotName, workerName);
+      throw new Error(`dsh-swarm: 工作树路径越界 "${dirName}"`);
+    }
+    let worktreeAdded = false;
+    let reusedExistingSlot = false;
+    try {
+      await ensureGitExclude(rootCwd);
+      const snap = await snapshotTrackedWorkingTree(rootCwd, headSha);
+      if (!snap.ok) {
+        if (slotName) releaseSlot2(rootCwd, slotName, workerName);
+        return { workspaceMode: "inherit", workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` };
+      }
+      const baseSha = snap.baseSha;
+      mkdirSync8(dirname9(wtPath), { recursive: true });
+      if (slotName && lstatExists(wtPath) && existsSync12(join13(wtPath, ".git"))) {
+        unlinkAllWorktreeLinks(wtPath);
+        const resetRes = await runGit(wtPath, ["checkout", "--detach", "--force", baseSha]);
+        const cleanRes = resetRes.code === 0 ? await runGit(wtPath, ["clean", "-fd"]) : resetRes;
+        if (resetRes.code === 0 && cleanRes.code === 0) {
+          worktreeAdded = true;
+          reusedExistingSlot = true;
+        }
+      }
+      if (!reusedExistingSlot) {
+        if (lstatExists(wtPath)) {
+          await this.removeTreeUnlocked(rootCwd, wtPath, workerName, { forceDeleteSlotDir: true });
+        }
+        await runGit(rootCwd, ["worktree", "prune"]);
+        const add = await runGit(rootCwd, ["worktree", "add", "--detach", wtPath, baseSha]);
+        if (add.code !== 0) {
+          if (slotName) releaseSlot2(rootCwd, slotName, workerName);
+          return {
+            workspaceMode: "inherit",
+            workspacePath: rootCwd,
+            fallbackReason: `git worktree add 失败，已降级为 inherit：${add.stderr.trim()}`
+          };
+        }
+        worktreeAdded = true;
+      }
+      const snapDir = baseSnapshotDir(rootCwd, workerName);
+      if (lstatExists(snapDir)) rmSync9(snapDir, { recursive: true, force: true });
+      const copiedFiles = await copySmallUntrackedFiles(rootCwd, wtPath, (_relPosix, dstFile, hash) => {
+        try {
+          const snapFile = baseSnapshotFile(rootCwd, workerName, hash);
+          if (!existsSync12(snapFile)) {
+            mkdirSync8(snapDir, { recursive: true });
+            copyFileSync2(dstFile, snapFile);
+          }
+        } catch {
+        }
+      });
+      const links = linkCompatibleNodeModules(rootCwd, wtPath);
+      writeUntrackedManifest(rootCwd, workerName, {
+        baseSha,
+        files: copiedFiles,
+        links,
+        ...slotName ? { slotName } : {},
+        workspacePath: wtPath
+      });
+      return { workspaceMode: "tree", workspacePath: wtPath, baseSha, ...slotName ? { slotName } : {} };
+    } catch (error) {
+      if (worktreeAdded || lstatExists(wtPath)) {
+        await this.removeTreeUnlocked(rootCwd, wtPath, workerName).catch(() => {
+        });
+      }
+      if (slotName) releaseSlot2(rootCwd, slotName, workerName);
+      return {
+        workspaceMode: "inherit",
+        workspacePath: rootCwd,
+        fallbackReason: `创建 Git worktree 异常，已降级为 inherit：${error instanceof Error ? error.message : String(error)}`
+      };
+    }
   }
   async createWslMirrorUnlocked(rootCwd, workerName, headSha, options) {
     try {
       await ensureGitExclude(rootCwd);
       const snap = await snapshotTrackedWorkingTree(rootCwd, headSha);
       if (!snap.ok) {
-        return { workspaceMode: "inherit", workspacePath: rootCwd, fallbackReason: `${snap.reason}，已降级为 inherit` };
+        return { workspaceMode: "inherit", workspacePath: rootCwd, fallbackReason: snap.reason };
       }
       const created = await createWslExt4Worktree({
         rootCwd,
@@ -13341,9 +14001,9 @@ var SwarmWorktreeManager = class {
       if (lstatExists(snapDir)) rmSync9(snapDir, { recursive: true, force: true });
       for (const [relPosix, hash] of Object.entries(created.copiedFiles)) {
         try {
-          const src = join14(rootCwd, relPosix);
+          const src = join13(rootCwd, relPosix);
           const dst = baseSnapshotFile(rootCwd, workerName, hash);
-          if (existsSync13(src) && !existsSync13(dst)) {
+          if (existsSync12(src) && !existsSync12(dst)) {
             mkdirSync8(snapDir, { recursive: true });
             copyFileSync2(src, dst);
           }
@@ -13366,7 +14026,7 @@ var SwarmWorktreeManager = class {
       return {
         workspaceMode: "inherit",
         workspacePath: rootCwd,
-        fallbackReason: `创建 WSL2 ext4 worktree 失败，已降级为 inherit：${err instanceof Error ? err.message : String(err)}`
+        fallbackReason: `创建 WSL2 ext4 worktree 失败：${err instanceof Error ? err.message : String(err)}`
       };
     }
   }
@@ -13391,7 +14051,7 @@ var SwarmWorktreeManager = class {
     return withRepoLock(rootCwd, async () => {
       const wslManifest = readUntrackedManifest(rootCwd, workerName);
       const isWslRemote = wslManifest?.wsl !== void 0 && process.platform === "win32";
-      if (!isWslRemote && (cmpPath(resolve10(rootCwd)) === cmpPath(resolve10(workspacePath)) || !existsSync13(workspacePath))) {
+      if (!isWslRemote && (cmpPath(resolve10(rootCwd)) === cmpPath(resolve10(workspacePath)) || !existsSync12(workspacePath))) {
         return {
           ok: true,
           workerName,
@@ -13476,7 +14136,7 @@ var SwarmWorktreeManager = class {
         unlinkSync2(resolvedWt);
       } else {
         unlinkAllWorktreeLinks(resolvedWt, recordedLinks);
-        if (isPooledSlot && !opts?.forceDeleteSlotDir && existsSync13(join14(resolvedWt, ".git"))) {
+        if (isPooledSlot && !opts?.forceDeleteSlotDir && existsSync12(join13(resolvedWt, ".git"))) {
           await runGit(resolvedWt, ["checkout", "--detach", "--force", "HEAD"]);
           await runGit(resolvedWt, ["clean", "-fd"]);
           releaseSlot2(rootCwd, dirName, workerName);
@@ -13497,11 +14157,11 @@ var SwarmWorktreeManager = class {
   /** Remove stale worktrees, WSL2 ext4 mirrors, and orphaned manifests/snapshots. */
   async pruneOrphanedTrees(rootCwd, activeWorkspacePaths = /* @__PURE__ */ new Set(), options) {
     return withRepoLock(rootCwd, async () => {
-      const swarmDir = join14(rootCwd, SWARM_WORKTREE_DIR);
+      const swarmDir = join13(rootCwd, SWARM_WORKTREE_DIR);
       const roots = resolveManagedWorktreeRoots(rootCwd);
-      const hasGit = existsSync13(join14(rootCwd, ".git"));
-      const hasSwarmDir = existsSync13(swarmDir);
-      const hasNativeWt = roots.nativeWtRoot !== null && existsSync13(resolve10(roots.nativeWtRoot, WORKTREES_SUBDIR));
+      const hasGit = existsSync12(join13(rootCwd, ".git"));
+      const hasSwarmDir = existsSync12(swarmDir);
+      const hasNativeWt = roots.nativeWtRoot !== null && existsSync12(resolve10(roots.nativeWtRoot, WORKTREES_SUBDIR));
       if (!hasGit && !hasSwarmDir && !hasNativeWt) {
         return { removed: [] };
       }
@@ -13517,7 +14177,7 @@ var SwarmWorktreeManager = class {
       const removed = [];
       const survivingTreePaths = /* @__PURE__ */ new Set();
       for (const worktreesDir of wtDirs) {
-        if (!existsSync13(worktreesDir)) continue;
+        if (!existsSync12(worktreesDir)) continue;
         for (const entry of readdirSync4(worktreesDir, { withFileTypes: true })) {
           if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
           const childPath = resolve10(worktreesDir, entry.name);
@@ -13536,7 +14196,7 @@ var SwarmWorktreeManager = class {
           removed.push(logicalName);
         }
       }
-      if (existsSync13(swarmDir)) {
+      if (existsSync12(swarmDir)) {
         for (const entry of readdirSync4(swarmDir, { withFileTypes: true })) {
           if (entry.isFile() && entry.name.startsWith(UNTRACKED_MANIFEST_PREFIX) && entry.name.endsWith(".json")) {
             const workerName = entry.name.slice(UNTRACKED_MANIFEST_PREFIX.length, -".json".length);
@@ -13562,9 +14222,9 @@ var SwarmWorktreeManager = class {
             const workerName = entry.name.slice(UNTRACKED_BASE_PREFIX.length);
             if (!SAFE_WORKTREE_NAME_RE.test(workerName)) continue;
             const defaultTree = resolve10(resolveWorktreesBaseDir(rootCwd), workerName);
-            if (!existsSync13(manifestPath(rootCwd, workerName)) && !activeCmp.has(cmpPath(defaultTree)) && !lstatExists(defaultTree)) {
+            if (!existsSync12(manifestPath(rootCwd, workerName)) && !activeCmp.has(cmpPath(defaultTree)) && !lstatExists(defaultTree)) {
               try {
-                rmSync9(join14(swarmDir, entry.name), { recursive: true, force: true });
+                rmSync9(join13(swarmDir, entry.name), { recursive: true, force: true });
               } catch {
               }
             }
@@ -13581,7 +14241,7 @@ var SwarmWorktreeManager = class {
 
 // src/modules/workspace/guard.ts
 import { lstatSync as lstatSync6, readlinkSync, realpathSync } from "node:fs";
-import { dirname as dirname10, isAbsolute as isAbsolute3, join as join15, relative as relative2, resolve as resolve11, win32 as win322 } from "node:path";
+import { dirname as dirname10, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve11, win32 as win322 } from "node:path";
 function canonicalizeTargetPath(workspaceRoot, rawPath, depth = 0) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error("dsh-swarm: symlink resolution depth exceeded");
@@ -13600,13 +14260,13 @@ function canonicalizeTargetPath(workspaceRoot, rawPath, depth = 0) {
     if (st !== void 0) {
       try {
         const real = realpathSync.native(cursor);
-        return normalizeSlashes(missing.length > 0 ? join15(real, ...missing.reverse()) : real);
+        return normalizeSlashes(missing.length > 0 ? join14(real, ...missing.reverse()) : real);
       } catch {
         if (st.isSymbolicLink()) {
           const linkTarget = readlinkSync(cursor);
           const resolvedLink = isAbsolute3(linkTarget) ? linkTarget : resolve11(dirname10(cursor), linkTarget);
           const canonicalLink = canonicalizeTargetPath(dirname10(cursor), resolvedLink, depth + 1);
-          return normalizeSlashes(missing.length > 0 ? join15(canonicalLink, ...missing.reverse()) : canonicalLink);
+          return normalizeSlashes(missing.length > 0 ? join14(canonicalLink, ...missing.reverse()) : canonicalLink);
         }
       }
     }
@@ -13704,7 +14364,42 @@ function createWorkspaceModule(options = {}) {
   };
 }
 
+// src/modules/shadow-verify/detect.ts
+import { existsSync as existsSync13, readFileSync as readFileSync11 } from "node:fs";
+import { join as join15 } from "node:path";
+function detectShadowVerifyCommand(projectDir) {
+  const pkgPath = join15(projectDir, "package.json");
+  const hasPnpmLock = existsSync13(join15(projectDir, "pnpm-lock.yaml"));
+  const runner = hasPnpmLock ? "pnpm run" : "npm run";
+  if (existsSync13(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync11(pkgPath, "utf8"));
+      const scripts = pkg?.scripts;
+      if (scripts && typeof scripts === "object") {
+        if (typeof scripts.typecheck === "string" && scripts.typecheck.trim().length > 0) {
+          return `${runner} typecheck`;
+        }
+        if (typeof scripts.check === "string" && /\btsc\b/i.test(scripts.check)) {
+          return `${runner} check`;
+        }
+        if (typeof scripts.test === "string" && scripts.test.trim().length > 0 && !/\bwatch\b/i.test(scripts.test) && !/no test specified/i.test(scripts.test)) {
+          return hasPnpmLock ? "pnpm test" : "npm test";
+        }
+      }
+    } catch {
+    }
+  }
+  const tsconfigPath = join15(projectDir, "tsconfig.json");
+  const localTsc = join15(projectDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  if (existsSync13(tsconfigPath) && existsSync13(localTsc)) {
+    return process.platform === "win32" ? `& "${localTsc}" --noEmit` : `"${localTsc}" --noEmit`;
+  }
+  return null;
+}
+
 // src/modules/shadow-verify/queue.ts
+import { existsSync as existsSync14, lstatSync as lstatSync7, mkdirSync as mkdirSync9, readdirSync as readdirSync5, rmSync as rmSync10, unlinkSync as unlinkSync3, writeFileSync as writeFileSync9 } from "node:fs";
+import { dirname as dirname11, join as join16, resolve as resolve12 } from "node:path";
 var INTEGRATION_SUBDIR = "integration";
 var SWARM_DIR = ".dsh-swarm";
 var LOGS_SUBDIR = "logs";
@@ -13766,13 +14461,49 @@ function extractTailLines(combined, logDir, label) {
     label
   }).tailLines;
 }
-function resolveDefaultEngine(explicitEngine, member) {
-  if (explicitEngine) return explicitEngine;
-  if (process.platform === "win32") {
-    if (member.agentEnv === "wsl" || (member.workspacePath?.startsWith("/") ?? false)) return "wsl-bash";
-    return "pwsh7";
+var WIN32_SYNTAX_RE = /(?:^|[\s"'=])[A-Za-z]:\\|\.(?:ps1|cmd|bat|exe)(?=[\s"']|$)|\$env:|(?<!&)&(?!&)\s*["']/i;
+var USES_NODE_PM_RE = /(?:^|[\s;&|])(?:npm|pnpm|npx|vitest|tsc)(?=[\s;&|]|$)/i;
+var WIN32_NATIVE_PKG_RE = /(?:^|-)win32-/i;
+function hasWin32NativeNodeModules(rootCwd) {
+  const nmDir = join16(rootCwd, "node_modules");
+  if (!existsSync14(nmDir)) return false;
+  for (const scope of ["@esbuild", "@swc", "@rollup"]) {
+    const scopeDir = join16(nmDir, scope);
+    if (!existsSync14(scopeDir)) continue;
+    try {
+      if (readdirSync5(scopeDir, { encoding: "utf8" }).some((entry) => WIN32_NATIVE_PKG_RE.test(entry))) {
+        return true;
+      }
+    } catch {
+    }
   }
-  return "posix-sh";
+  const binDir = join16(nmDir, ".bin");
+  if (existsSync14(binDir)) {
+    try {
+      if (readdirSync5(binDir, { encoding: "utf8" }).some((entry) => entry.toLowerCase().endsWith(".cmd"))) {
+        return true;
+      }
+    } catch {
+    }
+  }
+  return false;
+}
+function isCommandWslCompatible(command, rootCwd) {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (WIN32_SYNTAX_RE.test(trimmed)) return false;
+  if (USES_NODE_PM_RE.test(trimmed) && hasWin32NativeNodeModules(rootCwd)) return false;
+  return true;
+}
+function resolveDefaultEngine(explicitEngine, member, resolvedCommand, rootCwd, opts) {
+  if (explicitEngine) return explicitEngine;
+  if (process.platform !== "win32") return "posix-sh";
+  if (member.agentEnv === "wsl" || (member.workspacePath?.startsWith("/") ?? false)) return "wsl-bash";
+  const wslEnabled = opts.wslEnabled ?? true;
+  if (wslEnabled && opts.defaultAgentEnv !== "host" && opts.wslAvailable === true && isCommandWslCompatible(resolvedCommand, rootCwd)) {
+    return "wsl-bash";
+  }
+  return "pwsh7";
 }
 async function removeShadowWorktreeDir(rootCwd, shadowPath) {
   if (!lstatExists2(shadowPath)) return;
@@ -13842,7 +14573,10 @@ async function verifyAndLand(params) {
     wslDistro,
     pwsh7Path,
     requirePwsh7,
-    logDir
+    logDir,
+    wslEnabled,
+    defaultAgentEnv,
+    wslAvailable
   } = params;
   const isWslRemote = process.platform === "win32" && (member.agentEnv === "wsl" || (member.workspacePath?.startsWith("/") ?? false) || worktrees.isWslWorktree(rootCwd, member.name));
   if (member.workspaceMode === "inherit" || !member.workspacePath || isSamePathMaybeWsl(member.workspacePath, rootCwd) || !isWslRemote && !existsSync14(member.workspacePath) || includeFiles !== void 0 && includeFiles.length === 0) {
@@ -13866,7 +14600,11 @@ async function verifyAndLand(params) {
   if (!resolvedCommand) {
     return worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, { includeFiles });
   }
-  const resolvedEngine = resolveDefaultEngine(explicitEngine, member);
+  const resolvedEngine = resolveDefaultEngine(explicitEngine, member, resolvedCommand, rootCwd, {
+    wslEnabled,
+    defaultAgentEnv,
+    wslAvailable
+  });
   const resolvedLogDir = logDir ?? join16(rootCwd, SWARM_DIR, LOGS_SUBDIR);
   return withShadowLock(rootCwd, async () => {
     const pending = await worktrees.hasUnlandedChanges(rootCwd, member.name, member.workspacePath, member.baseSha);
@@ -14018,6 +14756,358 @@ async function verifyAndLand(params) {
   });
 }
 
+// src/modules/shadow-verify/batch.ts
+function isWslMember(rootCwd, member, worktrees) {
+  return process.platform === "win32" && (member.agentEnv === "wsl" || (member.workspacePath?.startsWith("/") ?? false) || worktrees.isWslWorktree(rootCwd, member.name));
+}
+function formatBatchLabel(members) {
+  if (members.length === 1) return members[0].name;
+  if (members.length === 2) return `${members[0].name},${members[1].name}`;
+  return `${members[0].name}+${members.length - 1}`;
+}
+async function rollbackLandedInReverse(rootCwd, worktrees, landed) {
+  const errors = [];
+  for (let i = landed.length - 1; i >= 0; i -= 1) {
+    const landId = landed[i].landId;
+    if (!landId) continue;
+    const rb = await worktrees.rollbackLand(rootCwd, landId);
+    if (!rb.ok) errors.push(`${landed[i].workerName}(${landId}): ${rb.error ?? rb.summary}`);
+  }
+  return errors;
+}
+async function landBatchWithoutVerify(params, members, skippedVerify) {
+  const results = [];
+  const applied = /* @__PURE__ */ new Set();
+  for (const m of members) {
+    const inc = params.includeFilesByMember?.[m.name];
+    const res = await params.worktrees.landTree(params.rootCwd, m.name, m.workspacePath, m.baseSha, {
+      includeFiles: inc,
+      ...skippedVerify ? { skippedVerify: true } : {}
+    });
+    if (!res.ok) {
+      const rbErrors = await rollbackLandedInReverse(params.rootCwd, params.worktrees, results);
+      const rbNote = rbErrors.length > 0 ? `（部分回滚失败：${rbErrors.join("；")}）` : `（已自动逆序回滚此前合入的 ${results.length} 个成员，主工作树保持洁净）`;
+      return {
+        ok: false,
+        results: [...results, res],
+        appliedFiles: [],
+        failedMember: m.name,
+        summary: `批量合入在 ${m.name} 处失败${rbNote}：${res.summary}`,
+        conflict: res.conflict ?? res.summary
+      };
+    }
+    results.push(res);
+    for (const f of res.appliedFiles) applied.add(f);
+  }
+  const appliedFiles = [...applied];
+  return {
+    ok: true,
+    results,
+    appliedFiles,
+    summary: `已批量合入 ${members.map((m) => m.name).join(", ")} 共 ${appliedFiles.length} 个文件${skippedVerify ? "（跳过影子验证）" : ""}。`
+  };
+}
+async function verifyAndLandBatch(params) {
+  const {
+    rootCwd,
+    members,
+    worktrees,
+    includeFilesByMember,
+    verifyCommand,
+    skipVerify = false,
+    verifyTimeoutMs = DEFAULT_VERIFY_TIMEOUT_MS,
+    telemetry,
+    events,
+    rootSessionId,
+    signal,
+    engine: explicitEngine,
+    wslDistro,
+    pwsh7Path,
+    requirePwsh7,
+    logDir,
+    wslEnabled,
+    defaultAgentEnv,
+    wslAvailable
+  } = params;
+  if (members.length === 0) {
+    return { ok: true, results: [], appliedFiles: [], summary: "没有可批量合入的工作树成员。" };
+  }
+  if (members.length === 1) {
+    const m = members[0];
+    const single = await verifyAndLand({
+      rootCwd,
+      member: m,
+      worktrees,
+      includeFiles: includeFilesByMember?.[m.name],
+      verifyCommand,
+      skipVerify,
+      verifyTimeoutMs,
+      telemetry,
+      events,
+      rootSessionId,
+      signal,
+      engine: explicitEngine,
+      wslDistro,
+      pwsh7Path,
+      requirePwsh7,
+      logDir,
+      wslEnabled,
+      defaultAgentEnv,
+      wslAvailable
+    });
+    return {
+      ok: single.ok,
+      results: [single],
+      appliedFiles: [...single.appliedFiles],
+      ...single.ok ? {} : { failedMember: m.name },
+      summary: single.summary,
+      ...single.conflict !== void 0 ? { conflict: single.conflict } : {},
+      ...single.shadowVerify !== void 0 ? { shadowVerify: single.shadowVerify } : {}
+    };
+  }
+  const eligible = members.filter((m) => {
+    const inc = includeFilesByMember?.[m.name];
+    if (inc !== void 0 && inc.length === 0) return false;
+    if (m.workspaceMode === "inherit" || !m.workspacePath) return false;
+    if (isSamePathMaybeWsl(m.workspacePath, rootCwd)) return false;
+    if (!isWslMember(rootCwd, m, worktrees) && !existsSync15(m.workspacePath)) return false;
+    return true;
+  });
+  if (eligible.length === 0) {
+    return landBatchWithoutVerify(params, members, skipVerify);
+  }
+  if (skipVerify) {
+    return landBatchWithoutVerify(params, eligible, true);
+  }
+  const trimmedCmd = verifyCommand?.trim() ?? "";
+  if (!trimmedCmd || trimmedCmd.toLowerCase() === "none") {
+    return landBatchWithoutVerify(params, eligible, false);
+  }
+  const repoCheck = await worktrees.isGitRepoReady(rootCwd);
+  if (!repoCheck.ready || !repoCheck.headSha) {
+    return landBatchWithoutVerify(params, eligible, false);
+  }
+  const resolvedCommand = trimmedCmd.toLowerCase() === "auto" ? detectShadowVerifyCommand(rootCwd) : trimmedCmd;
+  if (!resolvedCommand) {
+    return landBatchWithoutVerify(params, eligible, false);
+  }
+  return withShadowLock(rootCwd, async () => {
+    const pendingMembers = [];
+    for (const m of eligible) {
+      const pending = await worktrees.hasUnlandedChanges(rootCwd, m.name, m.workspacePath, m.baseSha);
+      if (pending.error || pending.hasChanges) pendingMembers.push(m);
+    }
+    if (pendingMembers.length === 0) {
+      return { ok: true, results: [], appliedFiles: [], summary: "所选工作树成员均无待合入改动。" };
+    }
+    const batchLabel = formatBatchLabel(pendingMembers);
+    const namesText = pendingMembers.map((m) => m.name).join(", ");
+    const startedAt = Date.now();
+    const shadowPath = resolveShadowTreePath(rootCwd);
+    const resolvedLogDir = logDir ?? join17(rootCwd, SWARM_DIR, LOGS_SUBDIR);
+    emitShadowStatus(telemetry, events, rootSessionId, {
+      member: batchLabel,
+      phase: "applying",
+      command: resolvedCommand,
+      startedAt,
+      summary: `正在将 [${namesText}] 的改动联合同步至影子集成树…`
+    });
+    const synced = await syncShadowTreeToRoot(rootCwd, shadowPath, repoCheck.headSha);
+    if (!synced.ok) {
+      const failedStatus = {
+        member: batchLabel,
+        phase: "failed",
+        command: resolvedCommand,
+        startedAt,
+        finishedAt: Date.now(),
+        summary: synced.error,
+        tailLines: [truncateLine(synced.error)]
+      };
+      emitShadowStatus(telemetry, events, rootSessionId, failedStatus);
+      return {
+        ok: false,
+        results: [],
+        appliedFiles: [],
+        summary: `影子集成树准备失败，主工作树未作任何修改：${synced.error}`,
+        conflict: synced.error,
+        shadowVerify: failedStatus
+      };
+    }
+    let totalChanges = 0;
+    for (const m of pendingMembers) {
+      const inc = includeFilesByMember?.[m.name];
+      const mergePlan = await withRepoLock(
+        rootCwd,
+        () => worktrees.computeMergePlan(rootCwd, shadowPath, m.name, m.workspacePath, m.baseSha, inc)
+      );
+      if (!mergePlan.ok) {
+        const failedStatus = {
+          member: m.name,
+          phase: "failed",
+          command: resolvedCommand,
+          startedAt,
+          finishedAt: Date.now(),
+          summary: mergePlan.summary,
+          tailLines: extractTailLines(mergePlan.conflict, resolvedLogDir, `shadow-batch-conflict-${m.name}`)
+        };
+        emitShadowStatus(telemetry, events, rootSessionId, failedStatus);
+        return {
+          ok: false,
+          results: [],
+          appliedFiles: [],
+          failedMember: m.name,
+          summary: `联合影子集成在合并 ${m.name} 时冲突，主工作树未作任何修改：${mergePlan.summary}`,
+          conflict: mergePlan.conflict,
+          shadowVerify: failedStatus
+        };
+      }
+      totalChanges += mergePlan.writes.size + mergePlan.deletes.length;
+      try {
+        for (const [relPosix, write] of mergePlan.writes.entries()) {
+          const dst = join17(shadowPath, relPosix);
+          mkdirSync10(dirname12(dst), { recursive: true });
+          writeFileSync10(dst, write.buf);
+        }
+        for (const relPosix of mergePlan.deletes) {
+          if (mergePlan.writes.has(relPosix)) continue;
+          const dst = join17(shadowPath, relPosix);
+          if (existsSync15(dst)) rmSync11(dst, { force: true });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const failedStatus = {
+          member: m.name,
+          phase: "failed",
+          command: resolvedCommand,
+          startedAt,
+          finishedAt: Date.now(),
+          summary: `联合影子集成树写入异常：${msg}`,
+          tailLines: [truncateLine(msg)]
+        };
+        emitShadowStatus(telemetry, events, rootSessionId, failedStatus);
+        return {
+          ok: false,
+          results: [],
+          appliedFiles: [],
+          failedMember: m.name,
+          summary: `联合影子集成树写入异常（${m.name}），主工作树未作任何修改：${msg}`,
+          conflict: msg,
+          shadowVerify: failedStatus
+        };
+      }
+    }
+    if (totalChanges === 0) {
+      emitShadowStatus(telemetry, events, rootSessionId, null);
+      return { ok: true, results: [], appliedFiles: [], summary: "所选工作树成员均无净变更需要合入。" };
+    }
+    const anyWsl = pendingMembers.some((m) => isWslMember(rootCwd, m, worktrees));
+    const resolvedEngine = resolveDefaultEngine(
+      explicitEngine,
+      anyWsl ? { ...pendingMembers[0], agentEnv: "wsl" } : pendingMembers[0],
+      resolvedCommand,
+      rootCwd,
+      { wslEnabled, defaultAgentEnv, wslAvailable }
+    );
+    emitShadowStatus(telemetry, events, rootSessionId, {
+      member: batchLabel,
+      phase: "verifying",
+      command: resolvedCommand,
+      startedAt,
+      summary: `联合影子验证中 (${resolvedEngine}, [${namesText}])：${resolvedCommand}`
+    });
+    const runRes = await execDualEngineCommand({
+      command: resolvedCommand,
+      cwd: shadowPath,
+      engine: resolvedEngine,
+      wslDistro,
+      pwsh7Path,
+      requirePwsh7,
+      timeoutMs: verifyTimeoutMs,
+      signal,
+      scrubEnv: true,
+      logDir: resolvedLogDir,
+      logLabel: `shadow-batch-${batchLabel.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+      maxOutputChars: 4e3,
+      maxTailLines: 30
+    });
+    const finishedAt = Date.now();
+    if (runRes.code !== 0 || runRes.timedOut || runRes.aborted) {
+      const reason = runRes.timedOut ? `联合影子验证超时（>${verifyTimeoutMs}ms）` : runRes.aborted ? "联合影子验证已中止" : runRes.engine === "fallback" ? runRes.error ?? "缺少 PowerShell 7.x，已阻断 cmd.exe / 5.1 回退" : `联合影子验证未通过（${resolvedEngine}，退出码 ${runRes.code}）`;
+      const failedStatus = {
+        member: batchLabel,
+        phase: "failed",
+        command: resolvedCommand,
+        startedAt,
+        finishedAt,
+        summary: `${reason}，主工作树保持洁净未修改`,
+        tailLines: runRes.tailLines
+      };
+      emitShadowStatus(telemetry, events, rootSessionId, failedStatus);
+      return {
+        ok: false,
+        results: [],
+        appliedFiles: [],
+        summary: `${reason}，已拦截联合合入 [${namesText}]，主工作树保持洁净。`,
+        conflict: runRes.prunedOutput || runRes.tailLines.join("\n") || reason,
+        shadowVerify: failedStatus
+      };
+    }
+    const passedPre = {
+      member: batchLabel,
+      phase: "passed",
+      command: resolvedCommand,
+      startedAt,
+      finishedAt,
+      summary: `联合影子验证通过 (${resolvedEngine}, [${namesText}], ${Math.max(1, Math.round((finishedAt - startedAt) / 1e3))}s)`,
+      tailLines: runRes.tailLines
+    };
+    const landedResults = [];
+    const appliedSet = /* @__PURE__ */ new Set();
+    for (const m of pendingMembers) {
+      const landRes = await worktrees.landTree(rootCwd, m.name, m.workspacePath, m.baseSha, {
+        includeFiles: includeFilesByMember?.[m.name],
+        shadowVerify: passedPre
+      });
+      if (!landRes.ok) {
+        const rbErrors = await rollbackLandedInReverse(rootCwd, worktrees, landedResults);
+        const rbNote = rbErrors.length > 0 ? `（部分回滚失败：${rbErrors.join("；")}）` : `（已自动逆序回滚此前合入的 ${landedResults.length} 个成员，主工作树保持洁净）`;
+        const failedCommit = {
+          member: m.name,
+          phase: "failed",
+          command: resolvedCommand,
+          startedAt,
+          finishedAt: Date.now(),
+          summary: `${landRes.summary}${rbNote}`,
+          tailLines: landRes.conflict ? extractTailLines(landRes.conflict, resolvedLogDir, `shadow-batch-commit-${m.name}`) : [truncateLine(landRes.summary)]
+        };
+        emitShadowStatus(telemetry, events, rootSessionId, failedCommit);
+        return {
+          ok: false,
+          results: [...landedResults, { ...landRes, shadowVerify: failedCommit }],
+          appliedFiles: [],
+          failedMember: m.name,
+          summary: `联合合入在提交 ${m.name} 时失败${rbNote}：${landRes.summary}`,
+          conflict: landRes.conflict ?? landRes.summary,
+          shadowVerify: failedCommit
+        };
+      }
+      landedResults.push(landRes);
+      for (const f of landRes.appliedFiles) appliedSet.add(f);
+    }
+    const appliedFiles = [...appliedSet];
+    const lastLandId = landedResults[landedResults.length - 1]?.landId;
+    const passedFinal = { ...passedPre, ...lastLandId ? { landId: lastLandId } : {} };
+    emitShadowStatus(telemetry, events, rootSessionId, passedFinal);
+    return {
+      ok: true,
+      results: landedResults.map((r) => ({ ...r, shadowVerify: { ...passedPre, ...r.landId ? { landId: r.landId } : {} } })),
+      appliedFiles,
+      summary: `已通过联合影子验证并原子合入 [${namesText}] 共 ${appliedFiles.length} 个文件（${appliedFiles.join(", ")}）。`,
+      shadowVerify: passedFinal
+    };
+  });
+}
+
 // src/modules/shadow-verify/index.ts
 var SHADOW_VERIFY_TOKEN = createServiceToken("swarm.shadowVerify");
 function createShadowVerifyModule() {
@@ -14030,16 +15120,184 @@ function createShadowVerifyModule() {
         detectShadowVerifyCommand,
         resolveShadowTreePath,
         cleanupShadowTree,
-        verifyAndLand: (params) => verifyAndLand({ ...params, events: params.events ?? kctx.events })
+        verifyAndLand: (params) => verifyAndLand({ ...params, events: params.events ?? kctx.events }),
+        verifyAndLandBatch: (params) => verifyAndLandBatch({ ...params, events: params.events ?? kctx.events })
       });
     }
   };
 }
 
-// src/adapter/tool-handlers.ts
-import { join as join17 } from "node:path";
+// src/adapter/env-probes.ts
+function computeEffectiveDefaultEnv(cfg, wsl) {
+  if (process.platform !== "win32") return "host";
+  const pref = cfg.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv;
+  if (cfg.wslEnabled === false || pref === "host") return "host";
+  return wsl.available && wsl.isolatedEnvReady ? "wsl" : "host";
+}
+function isDefaultWslAllowedByHost(cfg, rootAgent) {
+  if (process.platform !== "win32" || cfg.wslEnabled === false) return false;
+  const pref = cfg.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv;
+  if (pref === "host") return false;
+  if (pref === "wsl") return true;
+  const rootProv = rootAgent.model.current()?.provider?.toLowerCase();
+  const isMockRoot = rootProv === "mock" || rootProv === "test";
+  const hasShell = rootAgent.ctx.get("shell") !== void 0;
+  return !isMockRoot && hasShell;
+}
+var EnvironmentProbeCache = class {
+  constructor(getConfig, shell, wsl) {
+    this.getConfig = getConfig;
+    this.shell = shell;
+    this.wsl = wsl;
+    const initialCfg = getConfig();
+    const now = Date.now();
+    this.cache = {
+      agents: [
+        {
+          id: "dsh",
+          kind: "dsh",
+          env: "host",
+          displayName: "DSH 原生",
+          available: true,
+          supportsResume: true,
+          supportsReadOnly: true,
+          supportsStreaming: true,
+          probedAt: now
+        }
+      ],
+      wsl: {
+        platform: process.platform === "win32" || process.platform === "linux" || process.platform === "darwin" ? process.platform : "other",
+        inWsl: false,
+        enabled: initialCfg.wslEnabled,
+        available: false,
+        distro: initialCfg.wslDistro,
+        isolatedEnvReady: false,
+        checkedAt: now
+      },
+      pwsh: {
+        required: initialCfg.requirePwsh7 && process.platform === "win32",
+        available: false,
+        bundled: false,
+        utf8Locked: true,
+        fallbackBlocked: initialCfg.requirePwsh7,
+        shadowEngine: process.platform === "win32" ? "pwsh7" : "posix-sh",
+        checkedAt: now
+      },
+      hasProbed: false
+    };
+  }
+  cache;
+  inFlight = null;
+  wslInFlight = null;
+  wslProbed = false;
+  disposed = false;
+  /** Return `undefined` until the first startup probe finishes so early spawns are never false-rejected. */
+  getCachedAgents() {
+    return this.cache.hasProbed ? this.cache.agents : void 0;
+  }
+  /** Return the effective default execution environment (`'wsl'` when probed ready on Windows, else `'host'`). */
+  getEffectiveDefaultEnv() {
+    if (!this.wslProbed && !this.cache.hasProbed) return "host";
+    return computeEffectiveDefaultEnv(this.getConfig(), this.cache.wsl);
+  }
+  /** Return the cached WSL environment status (undefined before first probe finishes). */
+  getCachedWslStatus() {
+    return this.wslProbed || this.cache.hasProbed ? this.cache.wsl : void 0;
+  }
+  probeWslSingleFlight(wslDistro, wslEnabled, forceRefresh) {
+    if (!forceRefresh && this.wslInFlight !== null) {
+      return this.wslInFlight;
+    }
+    const p = this.wsl.probeWslEnvironment(wslDistro, { enabled: wslEnabled, forceRefresh }).then((wsl) => {
+      if (!this.disposed) {
+        this.cache = { ...this.cache, wsl };
+        this.wslProbed = true;
+      }
+      return wsl;
+    }).finally(() => {
+      if (this.wslInFlight === p) this.wslInFlight = null;
+    });
+    this.wslInFlight = p;
+    return p;
+  }
+  /**
+   * Single-flight await for the initial WSL2 environment probe (`wslProbed === true`)
+   * decoupled from slow heterogeneous CLI agent probing, with 12s cold-start ceiling.
+   * Clears `wslInFlight` on failure so subsequent callers can retry cleanly.
+   */
+  async waitForInitialWslProbe(timeoutMs = 12e3) {
+    if (this.wslProbed || this.cache.hasProbed) return this.cache.wsl;
+    const cfg = this.getConfig();
+    const pending = this.probeWslSingleFlight(cfg.wslDistro, cfg.wslEnabled, false);
+    let timer;
+    try {
+      const outcome = await Promise.race([
+        pending.then(
+          (wsl) => ({ kind: "ok", wsl }),
+          (err) => ({ kind: "err", err })
+        ),
+        new Promise((resolve15) => {
+          timer = setTimeout(() => resolve15({ kind: "timeout" }), Math.max(100, timeoutMs));
+          timer.unref?.();
+        })
+      ]);
+      if (outcome.kind === "ok") return outcome.wsl;
+      if (outcome.kind === "err") {
+        const msg = outcome.err instanceof Error ? outcome.err.message : String(outcome.err);
+        return { ...this.cache.wsl, error: msg };
+      }
+      if (this.wslProbed || this.cache.hasProbed) return this.cache.wsl;
+      return {
+        ...this.cache.wsl,
+        error: this.cache.wsl.error ?? `WSL2 初始化探测超时 (${timeoutMs}ms)`
+      };
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+    }
+  }
+  async refresh(options) {
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh && this.cache.hasProbed && options?.includeWsl === void 0) {
+      return this.cache;
+    }
+    if (!forceRefresh && this.inFlight !== null && options?.includeWsl === void 0) {
+      return this.inFlight;
+    }
+    const cfg = this.getConfig();
+    const wslEnabled = options?.includeWsl !== void 0 ? options.includeWsl && cfg.wslEnabled : cfg.wslEnabled;
+    const wslPromise = this.probeWslSingleFlight(cfg.wslDistro, wslEnabled, forceRefresh);
+    const run = (async () => {
+      const [agents, wsl, pwsh] = await Promise.all([
+        probeAvailableAgents({ wslEnabled, wslDistro: cfg.wslDistro, forceRefresh }),
+        wslPromise,
+        this.shell.probePwshEnvironment(cfg.pwsh7Path, { requirePwsh7: cfg.requirePwsh7, forceRefresh })
+      ]);
+      if (!this.disposed) {
+        this.cache = { agents, wsl, pwsh, hasProbed: true };
+        this.wslProbed = true;
+      }
+      return this.cache;
+    })();
+    if (options?.includeWsl === void 0) {
+      const tracked = run.finally(() => {
+        if (this.inFlight === tracked) this.inFlight = null;
+      });
+      this.inFlight = tracked;
+      return tracked;
+    }
+    return run;
+  }
+  warmUp() {
+    void this.refresh().catch(() => {
+    });
+  }
+  dispose() {
+    this.disposed = true;
+  }
+};
 
 // src/adapter/tool-lessons.ts
+import { join as join18 } from "node:path";
 function formatRosterText(members, plan, headSeq) {
   const killedCount = members.filter((m) => m.state === "killed").length;
   const live = members.filter((m) => m.state !== "killed");
@@ -14143,6 +15401,292 @@ async function finalizeSuccessfulLand(params) {
     dagAdvance: { completedTaskIds: [], wokenTasks: [] }
   };
 }
+async function resolveLandTargets(params) {
+  const { rawName, state, rootCwd, isCoordinator, lowerCaller, worktrees } = params;
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    throw new Error('dsh-swarm: land 需要提供成员 name（或传 "all" / 逗号分隔成员名批量合入）');
+  }
+  if (trimmed.toLowerCase() === "all") {
+    const candidates = [];
+    for (const m of state.members) {
+      if (m.role === "coordinator" || m.workspaceMode !== "tree" || m.state === "killed") continue;
+      if (!isCoordinator && m.spawnedBy !== lowerCaller) continue;
+      if (m.landed !== true) {
+        candidates.push(m);
+        continue;
+      }
+      const unlanded = await worktrees.hasUnlandedChanges(rootCwd, m.name, m.workspacePath, m.baseSha);
+      if (unlanded.hasChanges) candidates.push(m);
+    }
+    return candidates;
+  }
+  const names = trimmed.includes(",") ? [...new Set(trimmed.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))] : [trimmed.toLowerCase()];
+  if (names.length === 0) {
+    throw new Error("dsh-swarm: land 需要提供有效的成员 name");
+  }
+  const resolved = [];
+  for (const name2 of names) {
+    const member = state.members.find((m) => m.name === name2);
+    if (member === void 0) {
+      throw new Error(`dsh-swarm: 未找到成员 "${name2}"`);
+    }
+    if (!isCoordinator && member.spawnedBy !== lowerCaller) {
+      throw new Error(`dsh-swarm: 无权合入非自己生成的成员 "${name2}"`);
+    }
+    resolved.push(member);
+  }
+  return resolved;
+}
+async function collectOtherUnlandedTreeMembers(params) {
+  const others = [];
+  for (const m of params.state.members) {
+    if (params.excludeNames.has(m.name) || m.role === "coordinator" || m.workspaceMode !== "tree" || m.state === "killed") {
+      continue;
+    }
+    const unlanded = await params.worktrees.hasUnlandedChanges(params.rootCwd, m.name, m.workspacePath, m.baseSha);
+    if (unlanded.hasChanges) others.push(m.name);
+  }
+  return others;
+}
+async function postShadowFailureDiagnostic(params) {
+  const { board, rootAgent, author, authorRole, targetNames, summary, conflict, tailLines, otherUnlandedMembers } = params;
+  const batchHint = otherUnlandedMembers && otherUnlandedMembers.length > 0 ? `检测到尚有其他未合入工作树 [${otherUnlandedMembers.join(", ")}]；若测试跨模块依赖，请改调 swarm({ action: "land", name: "all" }) 一次性联合验证并合入全部工作树。` : void 0;
+  const mentions = targetNames.map((n) => `@${n}`).join(" ");
+  const tail = tailLines?.slice(-10).join("\n") || conflict || summary;
+  const hintLine = batchHint ? `
+${batchHint}` : "";
+  await board.postMessage(rootAgent, {
+    author,
+    authorRole,
+    tag: "blocked",
+    text: `${mentions} [blocked] 影子集成验证未通过（主工作树保持洁净未修改）：${summary}${hintLine}
+${tail}`.slice(0, 2e3),
+    meta: {
+      kind: "shadow-verify-failed",
+      ...targetNames.length === 1 ? { member: targetNames[0] } : { members: [...targetNames] }
+    }
+  }).catch(() => {
+  });
+  return batchHint;
+}
+async function executeSingleMemberLand(ctxParams) {
+  const {
+    rootAgent,
+    store,
+    board,
+    worktrees,
+    cfg,
+    telemetry,
+    wslAvailable,
+    author,
+    authorRole,
+    signal,
+    verifyAndLandFn,
+    member,
+    includeFiles,
+    skipVerify = false
+  } = ctxParams;
+  const rootCwd = rootAgent.session.header.cwd ?? process.cwd();
+  const useShadow = cfg.shadowIntegration !== false && !skipVerify;
+  const res = useShadow ? await verifyAndLandFn({
+    rootCwd,
+    member,
+    worktrees,
+    includeFiles,
+    verifyCommand: cfg.verifyCommand,
+    skipVerify,
+    telemetry,
+    rootSessionId: rootAgent.id,
+    signal,
+    wslEnabled: cfg.wslEnabled !== false,
+    defaultAgentEnv: cfg.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv,
+    wslAvailable,
+    wslDistro: cfg.wslDistro,
+    ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
+    requirePwsh7: cfg.requirePwsh7,
+    logDir: join18(rootCwd, ".dsh-swarm", "logs")
+  }) : await worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, {
+    includeFiles,
+    ...skipVerify ? { skippedVerify: true } : {}
+  });
+  if (res.ok) {
+    const finalized = await finalizeSuccessfulLand({
+      store,
+      board,
+      worktrees,
+      rootAgent,
+      member,
+      res,
+      includeFiles,
+      author,
+      authorRole
+    });
+    return {
+      ...res,
+      fullyLanded: finalized.fullyLanded,
+      ...finalized.remainingFiles.length > 0 ? { remainingUnlandedFiles: finalized.remainingFiles } : {},
+      dagAdvance: finalized.dagAdvance
+    };
+  }
+  if (res.shadowVerify?.phase === "failed") {
+    const latest = store.getState(rootAgent.session);
+    const otherUnlanded = latest !== null ? await collectOtherUnlandedTreeMembers({
+      state: latest,
+      excludeNames: /* @__PURE__ */ new Set([member.name]),
+      rootCwd,
+      worktrees
+    }) : [];
+    const batchHint = await postShadowFailureDiagnostic({
+      board,
+      rootAgent,
+      author,
+      authorRole,
+      targetNames: [member.name],
+      summary: res.shadowVerify.summary ?? res.summary,
+      conflict: res.conflict,
+      tailLines: res.shadowVerify.tailLines,
+      otherUnlandedMembers: otherUnlanded
+    });
+    if (batchHint !== void 0) {
+      return {
+        ...res,
+        summary: `${res.summary}
+${batchHint}`,
+        otherUnlandedMembers: otherUnlanded,
+        hint: batchHint
+      };
+    }
+  }
+  return res;
+}
+async function executeSwarmLandAction(params) {
+  const {
+    rawName,
+    state,
+    rootAgent,
+    isCoordinator,
+    lowerCaller,
+    callerRole,
+    store,
+    board,
+    worktrees,
+    cfg,
+    telemetry,
+    ensureWslStatus,
+    signal,
+    verifyAndLandFn,
+    verifyAndLandBatchFn
+  } = params;
+  const rootCwd = rootAgent.session.header.cwd ?? process.cwd();
+  const targets = await resolveLandTargets({
+    rawName,
+    state,
+    rootCwd,
+    isCoordinator,
+    lowerCaller,
+    worktrees
+  });
+  if (targets.length === 0) {
+    return {
+      ok: true,
+      batch: true,
+      members: [],
+      appliedFiles: [],
+      summary: "当前没有需要合入的未合入 tree 工作树。"
+    };
+  }
+  const useShadow = cfg.shadowIntegration !== false;
+  const allowWslVerify = useShadow && isDefaultWslAllowedByHost(cfg, {
+    model: rootAgent.model,
+    ctx: rootAgent.ctx
+  });
+  const wslVerifyStatus = allowWslVerify ? await ensureWslStatus?.() : void 0;
+  const wslAvailable = wslVerifyStatus?.available === true && wslVerifyStatus?.isolatedEnvReady === true;
+  if (targets.length === 1) {
+    return await executeSingleMemberLand({
+      rootAgent,
+      store,
+      board,
+      worktrees,
+      cfg,
+      telemetry,
+      wslAvailable,
+      author: lowerCaller,
+      authorRole: callerRole,
+      signal,
+      verifyAndLandFn,
+      member: targets[0]
+    });
+  }
+  const batchRes = await verifyAndLandBatchFn({
+    rootCwd,
+    members: targets,
+    worktrees,
+    verifyCommand: cfg.verifyCommand,
+    skipVerify: !useShadow,
+    telemetry,
+    rootSessionId: rootAgent.id,
+    signal,
+    wslEnabled: cfg.wslEnabled !== false,
+    defaultAgentEnv: cfg.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv,
+    wslAvailable,
+    wslDistro: cfg.wslDistro,
+    ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
+    requirePwsh7: cfg.requirePwsh7,
+    logDir: join18(rootCwd, ".dsh-swarm", "logs")
+  });
+  if (batchRes.ok) {
+    const resultByWorker = /* @__PURE__ */ new Map();
+    for (const r of batchRes.results) {
+      resultByWorker.set(r.workerName.toLowerCase(), r);
+    }
+    const memberResults = [];
+    for (const m of targets) {
+      const itemRes = resultByWorker.get(m.name.toLowerCase()) ?? {
+        ok: true,
+        workerName: m.name,
+        appliedFiles: [],
+        summary: "成员工作树无净变更需要合入。"
+      };
+      const finalized = await finalizeSuccessfulLand({
+        store,
+        board,
+        worktrees,
+        rootAgent,
+        member: m,
+        res: itemRes,
+        author: lowerCaller,
+        authorRole: callerRole
+      });
+      memberResults.push({
+        ...itemRes,
+        fullyLanded: finalized.fullyLanded,
+        ...finalized.remainingFiles.length > 0 ? { remainingUnlandedFiles: finalized.remainingFiles } : {},
+        dagAdvance: finalized.dagAdvance
+      });
+    }
+    return {
+      ...batchRes,
+      batch: true,
+      members: targets.map((t) => t.name),
+      results: memberResults
+    };
+  }
+  if (batchRes.shadowVerify?.phase === "failed") {
+    await postShadowFailureDiagnostic({
+      board,
+      rootAgent,
+      author: lowerCaller,
+      authorRole: callerRole,
+      targetNames: targets.map((t) => t.name),
+      summary: batchRes.shadowVerify.summary ?? batchRes.summary,
+      conflict: batchRes.conflict,
+      tailLines: batchRes.shadowVerify.tailLines
+    });
+  }
+  return batchRes;
+}
 
 // src/adapter/tool-handlers.ts
 async function executeSwarmToolAction(params) {
@@ -14242,10 +15786,33 @@ async function executeSwarmToolAction(params) {
       }
       const cfg = deps.getConfig();
       const rawAgent = typeof args.agent === "string" && args.agent.trim().length > 0 ? args.agent.trim() : void 0;
-      const runtimeSpec = parseAgentRuntimeSpec(rawAgent);
+      const role = args.role ?? "worker";
+      const requestedWs = args.workspace ?? cfg.defaultWorkspace;
+      const hasFork = args.fork !== void 0 && args.fork.trim().length > 0;
+      let autoSelectedWsl = false;
+      let autoEnvFallbackReason;
+      let runtimeSpec = parseAgentRuntimeSpec(rawAgent);
       if (runtimeSpec === null) {
         const avail = deps.getAvailableAgents?.()?.filter((a) => a.available).map((a) => a.id) ?? ["dsh"];
         throw new Error(`dsh-swarm: invalid agent "${args.agent}" (available: ${avail.join(", ")})`);
+      }
+      if (rawAgent === void 0 || rawAgent.toLowerCase() === "dsh") {
+        const allowAutoByHost = isDefaultWslAllowedByHost(cfg, {
+          model: rootAgent.model,
+          ctx: targetCtx
+        });
+        if (requestedWs === "tree" && !hasFork && allowAutoByHost) {
+          const wslStatus = await deps.ensureWslStatus?.();
+          if (wslStatus?.available && wslStatus.isolatedEnvReady) {
+            const wslDsh = parseAgentRuntimeSpec("wsl:dsh");
+            if (wslDsh !== null) {
+              runtimeSpec = wslDsh;
+              autoSelectedWsl = true;
+            }
+          } else {
+            autoEnvFallbackReason = `WSL2 隔离环境未就绪（${wslStatus?.error ?? "isolatedEnvReady=false"}），已自动回退宿主机 dsh`;
+          }
+        }
       }
       if (runtimeSpec.kind !== "dsh" && cfg.externalAgentsEnabled === false) {
         throw new Error(`dsh-swarm: external agent "${runtimeSpec.id}" is disabled by config (available: dsh)`);
@@ -14254,7 +15821,7 @@ async function executeSwarmToolAction(params) {
         const avail = deps.getAvailableAgents?.()?.filter((a) => a.available && a.env !== "wsl").map((a) => a.id) ?? ["dsh"];
         throw new Error(`dsh-swarm: WSL runtime "${runtimeSpec.id}" is disabled by config (available: ${avail.join(", ")})`);
       }
-      if (rawAgent !== void 0 && runtimeSpec.kind !== "acp") {
+      if (rawAgent !== void 0 && !autoSelectedWsl && runtimeSpec.kind !== "acp") {
         const catalog = deps.getAvailableAgents?.();
         if (catalog && catalog.length > 0) {
           const match = catalog.find((a) => a.id === runtimeSpec.id);
@@ -14264,8 +15831,6 @@ async function executeSwarmToolAction(params) {
           }
         }
       }
-      const role = args.role ?? "worker";
-      const requestedWs = args.workspace ?? cfg.defaultWorkspace;
       const shards = Array.isArray(args.tasks) && args.tasks.length > 0 ? args.tasks.map((t, idx) => ({ name: `${baseName}-${idx + 1}`, slice: t })) : args.n !== void 0 && args.n > 1 ? Array.from({ length: args.n }, (_, idx) => ({ name: `${baseName}-${idx + 1}`, slice: "" })) : [{ name: baseName, slice: "" }];
       if (shards.length > 16) {
         throw new Error("dsh-swarm: 单次 add 最多生成 16 个分片成员");
@@ -14313,6 +15878,7 @@ async function executeSwarmToolAction(params) {
       }
       const spawned = [];
       for (const s of shards) {
+        let effectiveSpec = runtimeSpec;
         let wsMode = requestedWs;
         let wsPath = rootCwd;
         let baseSha;
@@ -14322,15 +15888,19 @@ async function executeSwarmToolAction(params) {
           const tree = await deps.worktrees.createTree(
             rootCwd,
             s.name,
-            runtimeSpec.env === "wsl" ? { agentEnv: "wsl", wslDistro: cfg.wslDistro } : {}
+            effectiveSpec.env === "wsl" ? { agentEnv: "wsl", wslDistro: cfg.wslDistro } : {}
           );
           wsMode = tree.workspaceMode;
           wsPath = tree.workspacePath;
           baseSha = tree.baseSha;
           if (tree.agentEnv === "wsl") {
             wslWorkspacePath = tree.workspacePath;
+          } else if (autoSelectedWsl) {
+            effectiveSpec = parseAgentRuntimeSpec("dsh") ?? effectiveSpec;
           }
-          fallbackReason = tree.fallbackReason;
+          fallbackReason = [autoEnvFallbackReason, tree.fallbackReason].filter(Boolean).join("；") || void 0;
+        } else if (autoEnvFallbackReason) {
+          fallbackReason = autoEnvFallbackReason;
         }
         try {
           const fullBrief = s.slice ? `${brief}
@@ -14359,9 +15929,9 @@ async function executeSwarmToolAction(params) {
             fork: args.fork,
             tier: args.tier,
             model: args.model,
-            agent: runtimeSpec.id,
+            agent: effectiveSpec.id,
             ...wslWorkspacePath ? { wslWorkspacePath } : {},
-            ...runtimeSpec.env === "wsl" ? { wslDistro: cfg.wslDistro } : {},
+            ...effectiveSpec.env === "wsl" ? { wslDistro: cfg.wslDistro } : {},
             initialBrief: dispatchText,
             initialBriefFromSeq: boardEntry.seq,
             signal: exec.signal
@@ -14369,7 +15939,8 @@ async function executeSwarmToolAction(params) {
           spawned.push({
             name: member.name,
             role,
-            ...member.agentRuntime && member.agentRuntime !== "dsh" ? { agent: member.agentRuntime } : {},
+            agent: member.agentRuntime ?? effectiveSpec.id,
+            ...member.agentEnv ? { agentEnv: member.agentEnv } : {},
             workspaceMode: member.workspaceMode,
             workspacePath: member.workspacePath,
             model: member.model,
@@ -14397,64 +15968,23 @@ async function executeSwarmToolAction(params) {
       };
     }
     case "land": {
-      const targetName = (args.name ?? "").trim().toLowerCase();
-      if (!targetName) throw new Error("dsh-swarm: land 需要提供成员 name");
-      const member = state.members.find((m) => m.name === targetName);
-      if (member === void 0) throw new Error(`dsh-swarm: 未找到成员 "${args.name}"`);
-      if (!isCoordinator && member.spawnedBy !== lowerCaller) {
-        throw new Error(`dsh-swarm: 无权合入非自己生成的成员 "${targetName}"`);
-      }
-      const cfg = deps.getConfig();
-      const res = cfg.shadowIntegration !== false ? await verifyAndLand({
-        rootCwd,
-        member,
+      return await executeSwarmLandAction({
+        rawName: args.name ?? "",
+        state,
+        rootAgent,
+        isCoordinator,
+        lowerCaller,
+        callerRole,
+        store: deps.store,
+        board: deps.board,
         worktrees: deps.worktrees,
-        verifyCommand: cfg.verifyCommand,
-        skipVerify: false,
+        cfg: deps.getConfig(),
         telemetry: deps.telemetry,
-        rootSessionId: rootAgent.id,
+        ensureWslStatus: deps.ensureWslStatus,
         signal: exec.signal,
-        wslDistro: cfg.wslDistro,
-        ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
-        requirePwsh7: cfg.requirePwsh7,
-        logDir: join17(rootCwd, ".dsh-swarm", "logs")
-      }) : await deps.worktrees.landTree(
-        rootCwd,
-        member.name,
-        member.workspacePath,
-        member.baseSha
-      );
-      if (res.ok) {
-        const finalized = await finalizeSuccessfulLand({
-          store: deps.store,
-          board: deps.board,
-          worktrees: deps.worktrees,
-          rootAgent,
-          member,
-          res,
-          author: lowerCaller,
-          authorRole: callerRole
-        });
-        return {
-          ...res,
-          fullyLanded: finalized.fullyLanded,
-          ...finalized.remainingFiles.length > 0 ? { remainingUnlandedFiles: finalized.remainingFiles } : {},
-          dagAdvance: finalized.dagAdvance
-        };
-      }
-      if (res.shadowVerify?.phase === "failed") {
-        const tail = res.shadowVerify.tailLines?.slice(-10).join("\n") || res.conflict || res.summary;
-        await deps.board.postMessage(rootAgent, {
-          author: lowerCaller,
-          authorRole: callerRole,
-          tag: "blocked",
-          text: `@${member.name} [blocked] 影子集成验证未通过（主工作树保持洁净未修改）：${res.shadowVerify.summary ?? res.summary}
-${tail}`.slice(0, 2e3),
-          meta: { kind: "shadow-verify-failed", member: member.name }
-        }).catch(() => {
-        });
-      }
-      return res;
+        verifyAndLandFn: verifyAndLand,
+        verifyAndLandBatchFn: verifyAndLandBatch
+      });
     }
     case "model": {
       const targetName = (args.name ?? lowerCaller).trim().toLowerCase();
@@ -14760,6 +16290,7 @@ ${res.conflict}` : ""}` };
           if (parsed.preset) {
             await deps.router.applyRoutingPreset(parsed.preset, void 0, false);
           }
+          await deps.prepareWslProbe?.(agent);
           const { handoffId, kickoffPrompt } = deps.startNewHandoff(agent, parsed.argument, parsed.mode, {
             preset: parsed.preset,
             agent: parsed.agent
@@ -15052,6 +16583,8 @@ function registerRuntimeActions(actions, deps) {
       const systemLoad = deps.loadMonitor.sampleNow();
       const routing = deps.router.getRoutingState();
       const cfgNow = deps.getConfig();
+      const defaultAgentEnv = cfgNow.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv;
+      const effectiveDefaultEnv = computeEffectiveDefaultEnv(cfgNow, envState.wsl);
       const reply = {
         ok: true,
         activePreset: routing.activePreset,
@@ -15063,7 +16596,9 @@ function registerRuntimeActions(actions, deps) {
         pwsh: envState.pwsh,
         systemLoad,
         modelAllowlist: routing.modelAllowlist,
-        externalAgentsEnabled: cfgNow.externalAgentsEnabled !== false
+        externalAgentsEnabled: cfgNow.externalAgentsEnabled !== false,
+        defaultAgentEnv,
+        effectiveDefaultEnv
       };
       return reply;
     }
@@ -15431,95 +16966,8 @@ function registerWorktreeActions(actions, deps) {
   return disposers;
 }
 
-// src/adapter/env-probes.ts
-var EnvironmentProbeCache = class {
-  constructor(getConfig, shell, wsl) {
-    this.getConfig = getConfig;
-    this.shell = shell;
-    this.wsl = wsl;
-    const initialCfg = getConfig();
-    const now = Date.now();
-    this.cache = {
-      agents: [
-        {
-          id: "dsh",
-          kind: "dsh",
-          env: "host",
-          displayName: "DSH 原生",
-          available: true,
-          supportsResume: true,
-          supportsReadOnly: true,
-          supportsStreaming: true,
-          probedAt: now
-        }
-      ],
-      wsl: {
-        platform: process.platform === "win32" || process.platform === "linux" || process.platform === "darwin" ? process.platform : "other",
-        inWsl: false,
-        enabled: initialCfg.wslEnabled,
-        available: false,
-        distro: initialCfg.wslDistro,
-        isolatedEnvReady: false,
-        checkedAt: now
-      },
-      pwsh: {
-        required: initialCfg.requirePwsh7 && process.platform === "win32",
-        available: false,
-        bundled: false,
-        utf8Locked: true,
-        fallbackBlocked: initialCfg.requirePwsh7,
-        shadowEngine: process.platform === "win32" ? "pwsh7" : "posix-sh",
-        checkedAt: now
-      },
-      hasProbed: false
-    };
-  }
-  cache;
-  inFlight = null;
-  disposed = false;
-  /** Return `undefined` until the first startup probe finishes so early spawns are never false-rejected. */
-  getCachedAgents() {
-    return this.cache.hasProbed ? this.cache.agents : void 0;
-  }
-  async refresh(options) {
-    const forceRefresh = options?.forceRefresh === true;
-    if (!forceRefresh && this.cache.hasProbed && options?.includeWsl === void 0) {
-      return this.cache;
-    }
-    if (!forceRefresh && this.inFlight !== null && options?.includeWsl === void 0) {
-      return this.inFlight;
-    }
-    const cfg = this.getConfig();
-    const wslEnabled = options?.includeWsl !== void 0 ? options.includeWsl && cfg.wslEnabled : cfg.wslEnabled;
-    const run = (async () => {
-      const [agents, wsl, pwsh] = await Promise.all([
-        probeAvailableAgents({ wslEnabled, wslDistro: cfg.wslDistro, forceRefresh }),
-        this.wsl.probeWslEnvironment(cfg.wslDistro, { enabled: wslEnabled, forceRefresh }),
-        this.shell.probePwshEnvironment(cfg.pwsh7Path, { requirePwsh7: cfg.requirePwsh7, forceRefresh })
-      ]);
-      if (!this.disposed) {
-        this.cache = { agents, wsl, pwsh, hasProbed: true };
-      }
-      return this.cache;
-    })();
-    if (options?.includeWsl === void 0) {
-      this.inFlight = run.finally(() => {
-        if (this.inFlight === run) this.inFlight = null;
-      });
-    }
-    return run;
-  }
-  warmUp() {
-    void this.refresh().catch(() => {
-    });
-  }
-  dispose() {
-    this.disposed = true;
-  }
-};
-
 // src/adapter/http-adapter.ts
-import { existsSync as existsSync15, lstatSync as lstatSync8, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
+import { existsSync as existsSync16, lstatSync as lstatSync8, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname as extname2, isAbsolute as isAbsolute4, resolve as resolve13 } from "node:path";
 var ARTIFACT_MIME = {
@@ -15631,14 +17079,14 @@ function registerSwarmHttpRoutes(ctx, deps) {
             sendError(res, 403, "Access to internal git/manifest files is forbidden");
             return;
           }
-          if (!existsSync15(candidatePath)) {
+          if (!existsSync16(candidatePath)) {
             sendError(res, 404, "Artifact not found");
             return;
           }
           const canonicalRoots = [];
           for (const root of candidateRoots) {
             try {
-              if (existsSync15(root)) canonicalRoots.push(realpathSync2.native(root));
+              if (existsSync16(root)) canonicalRoots.push(realpathSync2.native(root));
             } catch {
             }
           }
@@ -15698,9 +17146,9 @@ function registerSwarmHttpRoutes(ctx, deps) {
 
 // src/adapter/lifecycle-hooks.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync16 } from "node:fs";
-import { join as join18, resolve as resolve14 } from "node:path";
-import { brandString as brandString8 } from "@deepseek-ai/dsh-brand";
+import { existsSync as existsSync17 } from "node:fs";
+import { join as join19, resolve as resolve14 } from "node:path";
+import { brandString as brandString9 } from "@deepseek-ai/dsh-brand";
 
 // src/adapter/tool-adapter.ts
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -15896,29 +17344,54 @@ ${value.architectureLessons}` : "";
       }
       const all = await deps.store.readAllBoardPosts(rootAgent.session, state.handoffId);
       const cap = Math.max(1, Math.min(args.limit ?? 20, 100));
+      const effectiveSince = typeof args.since === "number" && Number.isFinite(args.since) ? Math.max(0, Math.trunc(args.since)) : null;
       let posts = all;
+      let hasMore = false;
       const isTargetedSeqs = Array.isArray(args.seqs) && args.seqs.length > 0;
       if (isTargetedSeqs) {
         const wanted = new Set(args.seqs);
         posts = all.filter((p) => wanted.has(p.seq));
-      } else if (args.since !== void 0) {
-        posts = all.filter((p) => p.seq > args.since).slice(0, cap);
+      } else if (effectiveSince !== null) {
+        const matching = all.filter((p) => p.seq > effectiveSince);
+        hasMore = matching.length > cap;
+        posts = matching.slice(0, cap);
       } else {
+        hasMore = all.length > cap;
         posts = all.slice(-cap);
       }
-      if (exec.agent !== void 0 && posts.length > 0 && !isTargetedSeqs && (args.since !== void 0 || all.length <= cap)) {
-        deps.board.recordDeliveredSeq(exec.agent.id, posts[posts.length - 1].seq);
+      if (exec.agent !== void 0 && !isTargetedSeqs) {
+        if (posts.length > 0) {
+          deps.board.recordDeliveredSeq(exec.agent.id, posts[posts.length - 1].seq);
+        } else if (effectiveSince !== null && effectiveSince > 0) {
+          const prevCursor = typeof deps.board.getDeliveredCursor === "function" ? deps.board.getDeliveredCursor(exec.agent.id) : 0;
+          const targetSeq = Math.min(effectiveSince, state.boardHeadSeq);
+          if (targetSeq > prevCursor) {
+            const hasSkippedUnreadMention = all.some(
+              (p) => p.seq > prevCursor && p.seq <= targetSeq && p.author !== lowerCaller && (p.mentions.includes(lowerCaller) || p.mentions.includes("all"))
+            );
+            if (!hasSkippedUnreadMention) {
+              deps.board.recordDeliveredSeq(exec.agent.id, targetSeq);
+            }
+          }
+        }
       }
+      const mappedPosts = posts.map((p) => ({
+        seq: p.seq,
+        author: p.author,
+        tag: p.tag,
+        text: p.text,
+        mentions: p.mentions,
+        screenshots: p.screenshots
+      }));
+      const nextSince = isTargetedSeqs ? state.boardHeadSeq : hasMore && posts.length > 0 ? posts[posts.length - 1].seq : state.boardHeadSeq;
       return {
+        head: state.boardHeadSeq,
         headSeq: state.boardHeadSeq,
-        posts: posts.map((p) => ({
-          seq: p.seq,
-          author: p.author,
-          tag: p.tag,
-          text: p.text,
-          mentions: p.mentions,
-          screenshots: p.screenshots
-        }))
+        since: effectiveSince,
+        nextSince,
+        count: mappedPosts.length,
+        hasMore,
+        posts: mappedPosts
       };
     }
   }));
@@ -16006,7 +17479,16 @@ function createWorkerHooksBridge(deps) {
         info.rootAgent,
         info.member.name,
         info.member.role,
-        { store, sessions, worktrees, board, getConfig, telemetry, getAvailableAgents: () => envProbes.getCachedAgents() }
+        {
+          store,
+          sessions,
+          worktrees,
+          board,
+          getConfig,
+          telemetry,
+          getAvailableAgents: () => envProbes.getCachedAgents(),
+          ensureWslStatus: () => envProbes.waitForInitialWslProbe()
+        }
       );
       const disposePrompt = promptSvc.installWorker({
         sessionId: info.rootAgent.id,
@@ -16124,6 +17606,7 @@ function installLifecycleHooks(deps) {
     envProbes
   } = deps;
   const rootScopes = /* @__PURE__ */ new Map();
+  const coordPromptRefreshers = /* @__PURE__ */ new Map();
   const lifecycleLocks = /* @__PURE__ */ new Map();
   const workerErrorThrottle = /* @__PURE__ */ new Map();
   const pendingHeadlessKickoffs = /* @__PURE__ */ new Map();
@@ -16174,8 +17657,17 @@ function installLifecycleHooks(deps) {
     }
     return active;
   };
+  const prepareWslProbe = async (rootAgent) => {
+    if (isDefaultWslAllowedByHost(getConfig(), {
+      model: rootAgent.model,
+      ctx: rootAgent.ctx
+    })) {
+      await envProbes.waitForInitialWslProbe();
+    }
+  };
   const detachCoordinatorScope = (rootSessionId) => {
     humanLoop.questions.clearSession(rootSessionId);
+    coordPromptRefreshers.delete(rootSessionId);
     const dispose = rootScopes.get(rootSessionId);
     if (dispose !== void 0) {
       rootScopes.delete(rootSessionId);
@@ -16206,14 +17698,34 @@ function installLifecycleHooks(deps) {
       rootAgent,
       "coordinator",
       "coordinator",
-      { store, sessions, worktrees, board, getConfig, telemetry, getAvailableAgents: () => envProbes.getCachedAgents() }
+      {
+        store,
+        sessions,
+        worktrees,
+        board,
+        getConfig,
+        telemetry,
+        getAvailableAgents: () => envProbes.getCachedAgents(),
+        ensureWslStatus: () => envProbes.waitForInitialWslProbe()
+      }
     );
-    const disposePrompt = promptSvc.installCoordinator({
+    const mountCoordPrompt = () => promptSvc.installCoordinator({
       sessionId: rootAgent.id,
       rootCtx: rootAgent.ctx,
       scope,
-      options: { mode, hasUserQuestions, hasNotebookRecall, availableAgents: envProbes.getCachedAgents() },
+      options: {
+        mode,
+        hasUserQuestions,
+        hasNotebookRecall,
+        availableAgents: envProbes.getCachedAgents(),
+        effectiveDefaultEnv: envProbes.getEffectiveDefaultEnv()
+      },
       getState: () => store.getState(rootAgent.session)
+    });
+    let disposePrompt = mountCoordPrompt();
+    coordPromptRefreshers.set(rootAgent.id, () => {
+      disposePrompt();
+      disposePrompt = mountCoordPrompt();
     });
     const disposeStopGate = board.installStopGate(rootAgent.ctx, rootAgent, "coordinator");
     const disposeCoordGuards = sessions.installCoordinatorGuards(rootAgent, { hasNotebookRecall });
@@ -16252,53 +17764,29 @@ function installLifecycleHooks(deps) {
   };
   const landMemberUnified = async (params) => {
     const { rootAgent, member, includeFiles, skipVerify = false, author, authorRole } = params;
-    const rootCwd = rootAgent.session.header.cwd ?? process.cwd();
     const cfg = getConfig();
     const useShadow = cfg.shadowIntegration !== false && !skipVerify;
-    const res = useShadow ? await shadowVerify.verifyAndLand({
-      rootCwd,
-      member,
-      worktrees,
-      includeFiles,
-      verifyCommand: cfg.verifyCommand,
-      skipVerify,
-      telemetry,
-      rootSessionId: rootAgent.id,
-      wslDistro: cfg.wslDistro,
-      ...cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {},
-      requirePwsh7: cfg.requirePwsh7,
-      logDir: resolve14(rootCwd, ".dsh-swarm", "logs")
-    }) : await worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, {
-      includeFiles,
-      ...skipVerify ? { skippedVerify: true } : {}
+    const allowWslVerify = useShadow && isDefaultWslAllowedByHost(cfg, {
+      model: rootAgent.model,
+      ctx: rootAgent.ctx
     });
-    if (res.ok) {
-      await finalizeSuccessfulLand({
-        store,
-        board,
-        worktrees,
-        rootAgent,
-        member,
-        res,
-        includeFiles,
-        author,
-        authorRole
-      });
-      return res;
-    }
-    if (res.shadowVerify?.phase === "failed") {
-      const tail = res.shadowVerify.tailLines?.slice(-10).join("\n") || res.conflict || res.summary;
-      await board.postMessage(rootAgent, {
-        author,
-        authorRole,
-        tag: "blocked",
-        text: `@${member.name} [blocked] 影子集成验证未通过（主工作树保持洁净未修改）：${res.shadowVerify.summary ?? res.summary}
-${tail}`.slice(0, 2e3),
-        meta: { kind: "shadow-verify-failed", member: member.name }
-      }).catch(() => {
-      });
-    }
-    return res;
+    const wslVerifyStatus = allowWslVerify ? await envProbes.waitForInitialWslProbe() : void 0;
+    const wslAvailable = wslVerifyStatus?.available === true && wslVerifyStatus?.isolatedEnvReady === true;
+    return await executeSingleMemberLand({
+      rootAgent,
+      store,
+      board,
+      worktrees,
+      cfg,
+      telemetry,
+      wslAvailable,
+      author,
+      authorRole,
+      verifyAndLandFn: shadowVerify.verifyAndLand,
+      member,
+      includeFiles,
+      skipVerify
+    });
   };
   const unlandByIdUnified = async (targetSession, landId, author = "human") => {
     const rootCwd = targetSession.header.cwd ?? process.cwd();
@@ -16361,7 +17849,7 @@ ${tail}`.slice(0, 2e3),
     });
     sessions.registerRoot(rootAgent);
     attachCoordinatorScope(rootAgent, mode);
-    if (existsSync16(join18(rootCwd, ".git")) || existsSync16(join18(rootCwd, ".dsh-swarm"))) {
+    if (existsSync17(join19(rootCwd, ".git")) || existsSync17(join19(rootCwd, ".dsh-swarm"))) {
       queueMicrotask(() => {
         void trackBgOp(worktrees.pruneOrphanedTrees(rootCwd, collectActiveWorktreePaths(rootCwd)).catch(() => {
         }));
@@ -16407,6 +17895,7 @@ ${tail}`.slice(0, 2e3),
   const resumeHandoff = async (rootAgent, note) => withLifecycleLock(rootAgent.id, async () => {
     const state = store.getState(rootAgent.session);
     if (state === null) return null;
+    await prepareWslProbe(rootAgent);
     const { state: activeState, resumeMsg } = prepareResumeState(rootAgent, note);
     queueMicrotask(() => {
       if (!store.isReady()) return;
@@ -16507,6 +17996,12 @@ ${tail}`.slice(0, 2e3),
     if (stashed === void 0) return next();
     byMsg.delete(String(first.id));
     if (byMsg.size === 0) pendingHeadlessKickoffs.delete(agent.id);
+    if (envProbes.getCachedWslStatus() === void 0) {
+      await prepareWslProbe(agent);
+      if (envProbes.getEffectiveDefaultEnv() === "wsl") {
+        coordPromptRefreshers.get(agent.id)?.();
+      }
+    }
     const rewritten = { ...first, content: [{ type: "text", text: stashed }] };
     return { kind: "enter", messages: [rewritten, ...messages.slice(1)] };
   }, { phase: "guard", scope: kctx.scope, label: "adapter:headless-pre-step" });
@@ -16534,7 +18029,7 @@ ${tail}`.slice(0, 2e3),
   }, { phase: "telemetry", scope: kctx.scope, label: "adapter:agent-disposed" });
   kctx.events.on("handoff:status", async (ev) => {
     if (ev.status !== "done") return;
-    const rootAgent = ctx.agents.get(brandString8(ev.sessionId));
+    const rootAgent = ctx.agents.get(brandString9(ev.sessionId));
     if (rootAgent === void 0) return;
     detachCoordinatorScope(rootAgent.id);
     const rootCwd = rootAgent.session.header.cwd ?? process.cwd();
@@ -16552,7 +18047,7 @@ ${tail}`.slice(0, 2e3),
   };
   kctx.events.on("human:awaiting", (ev) => {
     if (syncingAwaiting.has(ev.sessionId)) return;
-    const sid = brandString8(ev.sessionId);
+    const sid = brandString9(ev.sessionId);
     const session = ctx.agents.get(sid)?.session ?? ctx.sessions.get(sid);
     if (session === void 0 || !store.isReady()) return;
     queueMicrotask(() => {
@@ -16584,6 +18079,7 @@ ${tail}`.slice(0, 2e3),
     workerHooks,
     startNewHandoff,
     prepareResumeState,
+    prepareWslProbe,
     pauseHandoff,
     resumeHandoff,
     cancelHandoff,
@@ -16706,6 +18202,7 @@ var Config = z5.object({
   })).volatile(),
   externalAgentsEnabled: z5.boolean().default(DEFAULT_SWARM_CONFIG.externalAgentsEnabled).volatile(),
   wslEnabled: z5.boolean().default(DEFAULT_SWARM_CONFIG.wslEnabled).volatile(),
+  defaultAgentEnv: z5.union(["auto", "wsl", "host"]).default(DEFAULT_SWARM_CONFIG.defaultAgentEnv).volatile(),
   wslDistro: z5.string().default(DEFAULT_SWARM_CONFIG.wslDistro).volatile(),
   pwsh7Path: z5.string().volatile(),
   requirePwsh7: z5.boolean().default(DEFAULT_SWARM_CONFIG.requirePwsh7).volatile(),
@@ -16743,6 +18240,8 @@ function createConfigReader(rawConfig = {}) {
     const boostReasoningEffort = readStr(cfgObj.boostReasoningEffort);
     const verifyCommand = readStr(cfgObj.verifyCommand);
     const activePreset = readStr(cfgObj.activePreset);
+    const envRaw = readVolatile(cfgObj.defaultAgentEnv);
+    const defaultAgentEnv = envRaw === "auto" || envRaw === "wsl" || envRaw === "host" ? envRaw : DEFAULT_SWARM_CONFIG.defaultAgentEnv;
     const wslDistro = readStr(cfgObj.wslDistro) ?? DEFAULT_SWARM_CONFIG.wslDistro;
     const pwsh7Path = readStr(cfgObj.pwsh7Path);
     return {
@@ -16780,6 +18279,7 @@ function createConfigReader(rawConfig = {}) {
       ...providerPricing !== void 0 ? { providerPricing } : {},
       externalAgentsEnabled: readBool(cfgObj.externalAgentsEnabled, DEFAULT_SWARM_CONFIG.externalAgentsEnabled),
       wslEnabled: readBool(cfgObj.wslEnabled, DEFAULT_SWARM_CONFIG.wslEnabled),
+      defaultAgentEnv,
       wslDistro,
       ...pwsh7Path !== void 0 ? { pwsh7Path } : {},
       requirePwsh7: readBool(cfgObj.requirePwsh7, DEFAULT_SWARM_CONFIG.requirePwsh7),
@@ -16836,7 +18336,7 @@ function createApiAdaptersModule(options = {}) {
       const envProbes = new EnvironmentProbeCache(getConfig, shellSvc, wslSvc);
       envProbes.warmUp();
       const resolveSession = (sessionIdStr) => {
-        const sid = brandString9(sessionIdStr);
+        const sid = brandString10(sessionIdStr);
         const liveAgent = ctx.agents.get(sid);
         const session = liveAgent?.session ?? ctx.sessions.get(sid);
         return { sid, liveAgent, session };
@@ -16901,6 +18401,7 @@ function createApiAdaptersModule(options = {}) {
         store,
         router,
         startNewHandoff: lifecycle.startNewHandoff,
+        prepareWslProbe: lifecycle.prepareWslProbe,
         pauseHandoff: lifecycle.pauseHandoff,
         resumeHandoff: lifecycle.resumeHandoff,
         cancelHandoff: lifecycle.cancelHandoff,
@@ -17083,6 +18584,7 @@ export {
   createSwarmDispatchMessage,
   createTelemetrySseModule,
   createWslExt4Worktree,
+  defaultAgentEnvSchema,
   detectShadowVerifyCommand,
   evaluateSessionWatchdog,
   execDualEngineCommand,
@@ -17111,6 +18613,7 @@ export {
   installStopGateViaGateway,
   installWorkerPrompt,
   isBuildArtifactPath,
+  isCommandWslCompatible,
   isLikelyTestToolCall,
   isPathOutsideOwnedPaths,
   isPendingQuestionResult,
@@ -17214,6 +18717,7 @@ export {
   truncateText,
   validateSqliteDbPath,
   verifyAndLand,
+  verifyAndLandBatch,
   wakeModeSchema,
   windowsPathToWslPath,
   withRepoLock,

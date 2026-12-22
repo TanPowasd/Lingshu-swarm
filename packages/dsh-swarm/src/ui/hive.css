@@ -781,9 +781,27 @@
   stroke: var(--sw-verify);
 }
 
+.sw-hive-step-pill rect {
+  fill: color-mix(in srgb, var(--sw-telemetry) 15%, var(--sw-bg-card));
+  stroke: var(--sw-telemetry-border);
+  stroke-width: 0.9;
+}
+
 .sw-hive-step-pill text {
   font-family: var(--sw-font-mono);
+  font-size: 7.6px;
+  font-weight: var(--sw-weight-semibold);
   font-variant-numeric: tabular-nums;
+  fill: var(--sw-telemetry);
+}
+
+.sw-hive-step-pill-verify rect {
+  fill: color-mix(in srgb, var(--sw-verify) 15%, var(--sw-bg-card));
+  stroke: var(--sw-verify-border);
+}
+
+.sw-hive-step-pill-verify text {
+  fill: var(--sw-verify);
 }
 
 .sw-hive-runtime-chip rect {

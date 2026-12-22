@@ -31,6 +31,7 @@ import type { LiveTelemetryHub } from '../modules/telemetry-sse/index.js'
 import type { SwarmWorktreeManager } from '../modules/workspace/index.js'
 import {
   COORDINATOR_ACTIVE_DENY_TOOLS,
+  DEFAULT_SWARM_CONFIG,
   type AwaitingHumanState,
   type DshSwarmConfig,
   type HandoffMode,
@@ -42,9 +43,9 @@ import {
 } from '../protocol/index.js'
 import type { ActionLifecycleController } from './actions-session.js'
 import { buildCoordinatorKickoffPrompt, parseHandoffInput } from './command-adapter.js'
-import type { EnvironmentProbeCache } from './env-probes.js'
+import { isDefaultWslAllowedByHost, type EnvironmentProbeCache } from './env-probes.js'
 import { registerSwarmTools } from './tool-adapter.js'
-import { finalizeSuccessfulLand } from './tool-handlers.js'
+import { executeSingleMemberLand } from './tool-lessons.js'
 import { createWorkerHooksBridge } from './worker-hooks.js'
 
 export interface LifecycleDeps {
@@ -72,6 +73,7 @@ export interface LifecycleRuntime extends ActionLifecycleController {
     options?: { readonly preset?: string; readonly agent?: string },
   ): { handoffId: string; kickoffPrompt: string }
   prepareResumeState(rootAgent: Agent, note?: string): { state: SwarmStateView; resumeMsg: string }
+  prepareWslProbe(rootAgent: Agent): Promise<void>
   disposeAll(): Promise<void>
 }
 
@@ -83,6 +85,7 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
   } = deps
 
   const rootScopes = new Map<SessionId, () => void>()
+  const coordPromptRefreshers = new Map<SessionId, () => void>()
   const lifecycleLocks = new Map<SessionId, Promise<void>>()
   const workerErrorThrottle = new Map<string, number>()
   const pendingHeadlessKickoffs = new Map<SessionId, Map<string, string>>()
@@ -132,8 +135,18 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
     return active
   }
 
+  const prepareWslProbe = async (rootAgent: Agent): Promise<void> => {
+    if (isDefaultWslAllowedByHost(getConfig(), {
+      model: rootAgent.model,
+      ctx: rootAgent.ctx as { get(name: string): unknown },
+    })) {
+      await envProbes.waitForInitialWslProbe()
+    }
+  }
+
   const detachCoordinatorScope = (rootSessionId: SessionId): void => {
     humanLoop.questions.clearSession(rootSessionId)
+    coordPromptRefreshers.delete(rootSessionId)
     const dispose = rootScopes.get(rootSessionId)
     if (dispose !== undefined) {
       rootScopes.delete(rootSessionId)
@@ -167,14 +180,34 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
       rootAgent,
       'coordinator',
       'coordinator',
-      { store, sessions, worktrees, board, getConfig, telemetry, getAvailableAgents: () => envProbes.getCachedAgents() },
+      {
+        store,
+        sessions,
+        worktrees,
+        board,
+        getConfig,
+        telemetry,
+        getAvailableAgents: () => envProbes.getCachedAgents(),
+        ensureWslStatus: () => envProbes.waitForInitialWslProbe(),
+      },
     )
-    const disposePrompt = promptSvc.installCoordinator({
+    const mountCoordPrompt = () => promptSvc.installCoordinator({
       sessionId: rootAgent.id,
       rootCtx: rootAgent.ctx,
       scope,
-      options: { mode, hasUserQuestions, hasNotebookRecall, availableAgents: envProbes.getCachedAgents() },
+      options: {
+        mode,
+        hasUserQuestions,
+        hasNotebookRecall,
+        availableAgents: envProbes.getCachedAgents(),
+        effectiveDefaultEnv: envProbes.getEffectiveDefaultEnv(),
+      },
       getState: () => store.getState(rootAgent.session),
+    })
+    let disposePrompt = mountCoordPrompt()
+    coordPromptRefreshers.set(rootAgent.id, () => {
+      disposePrompt()
+      disposePrompt = mountCoordPrompt()
     })
     const disposeStopGate = board.installStopGate(rootAgent.ctx, rootAgent, 'coordinator')
     const disposeCoordGuards = sessions.installCoordinatorGuards(rootAgent, { hasNotebookRecall })
@@ -225,48 +258,30 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
     authorRole: MemberRole | 'human'
   }): Promise<LandResult> => {
     const { rootAgent, member, includeFiles, skipVerify = false, author, authorRole } = params
-    const rootCwd = rootAgent.session.header.cwd ?? process.cwd()
     const cfg = getConfig()
     const useShadow = cfg.shadowIntegration !== false && !skipVerify
+    const allowWslVerify = useShadow && isDefaultWslAllowedByHost(cfg, {
+      model: rootAgent.model,
+      ctx: rootAgent.ctx as { get(name: string): unknown },
+    })
+    const wslVerifyStatus = allowWslVerify ? await envProbes.waitForInitialWslProbe() : undefined
+    const wslAvailable = wslVerifyStatus?.available === true && wslVerifyStatus?.isolatedEnvReady === true
 
-    const res: LandResult = useShadow
-      ? await shadowVerify.verifyAndLand({
-          rootCwd,
-          member,
-          worktrees,
-          includeFiles,
-          verifyCommand: cfg.verifyCommand,
-          skipVerify,
-          telemetry,
-          rootSessionId: rootAgent.id,
-          wslDistro: cfg.wslDistro,
-          ...(cfg.pwsh7Path ? { pwsh7Path: cfg.pwsh7Path } : {}),
-          requirePwsh7: cfg.requirePwsh7,
-          logDir: resolve(rootCwd, '.dsh-swarm', 'logs'),
-        })
-      : await worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, {
-          includeFiles,
-          ...(skipVerify ? { skippedVerify: true } : {}),
-        })
-
-    if (res.ok) {
-      await finalizeSuccessfulLand({
-        store, board, worktrees, rootAgent, member, res, includeFiles, author, authorRole,
-      })
-      return res
-    }
-
-    if (res.shadowVerify?.phase === 'failed') {
-      const tail = res.shadowVerify.tailLines?.slice(-10).join('\n') || res.conflict || res.summary
-      await board.postMessage(rootAgent, {
-        author,
-        authorRole,
-        tag: 'blocked',
-        text: `@${member.name} [blocked] 影子集成验证未通过（主工作树保持洁净未修改）：${res.shadowVerify.summary ?? res.summary}\n${tail}`.slice(0, 2_000),
-        meta: { kind: 'shadow-verify-failed', member: member.name },
-      }).catch(() => {})
-    }
-    return res
+    return await executeSingleMemberLand({
+      rootAgent,
+      store,
+      board,
+      worktrees,
+      cfg,
+      telemetry,
+      wslAvailable,
+      author,
+      authorRole,
+      verifyAndLandFn: shadowVerify.verifyAndLand,
+      member,
+      includeFiles,
+      skipVerify,
+    })
   }
 
   const unlandByIdUnified = async (
@@ -399,6 +414,7 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
     withLifecycleLock(rootAgent.id, async () => {
       const state = store.getState(rootAgent.session)
       if (state === null) return null
+      await prepareWslProbe(rootAgent)
       const { state: activeState, resumeMsg } = prepareResumeState(rootAgent, note)
       queueMicrotask(() => {
         if (!store.isReady()) return
@@ -514,6 +530,13 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
     byMsg!.delete(String(first.id))
     if (byMsg!.size === 0) pendingHeadlessKickoffs.delete(agent.id)
 
+    if (envProbes.getCachedWslStatus() === undefined) {
+      await prepareWslProbe(agent)
+      if (envProbes.getEffectiveDefaultEnv() === 'wsl') {
+        coordPromptRefreshers.get(agent.id)?.()
+      }
+    }
+
     const rewritten: UserMessage = { ...first, content: [{ type: 'text', text: stashed }] }
     return { kind: 'enter', messages: [rewritten, ...messages.slice(1)] }
   }, { phase: 'guard', scope: kctx.scope, label: 'adapter:headless-pre-step' })
@@ -590,6 +613,7 @@ export function installLifecycleHooks(deps: LifecycleDeps): LifecycleRuntime {
     workerHooks,
     startNewHandoff,
     prepareResumeState,
+    prepareWslProbe,
     pauseHandoff,
     resumeHandoff,
     cancelHandoff,

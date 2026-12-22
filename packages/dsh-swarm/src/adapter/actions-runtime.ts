@@ -10,6 +10,7 @@
 import { SwarmActionError, type ActionRegistry, type Disposer } from '../kernel/index.js'
 import { validateSqliteDbPath } from '../modules/router/index.js'
 import {
+  DEFAULT_SWARM_CONFIG,
   routingPresetSchema,
   type ApprovalDecision,
   type EnvironmentStatusReply,
@@ -19,6 +20,7 @@ import {
   type RoutingPreset,
   type SwarmRpcPayloads,
 } from '../protocol/index.js'
+import { computeEffectiveDefaultEnv } from './env-probes.js'
 import {
   asPayloadRecord,
   capText,
@@ -65,6 +67,8 @@ export function registerRuntimeActions(actions: ActionRegistry, deps: SwarmActio
       const systemLoad = deps.loadMonitor.sampleNow()
       const routing = deps.router.getRoutingState()
       const cfgNow = deps.getConfig()
+      const defaultAgentEnv = cfgNow.defaultAgentEnv ?? DEFAULT_SWARM_CONFIG.defaultAgentEnv
+      const effectiveDefaultEnv = computeEffectiveDefaultEnv(cfgNow, envState.wsl)
       const reply: EnvironmentStatusReply = {
         ok: true,
         activePreset: routing.activePreset,
@@ -77,6 +81,8 @@ export function registerRuntimeActions(actions: ActionRegistry, deps: SwarmActio
         systemLoad,
         modelAllowlist: routing.modelAllowlist,
         externalAgentsEnabled: cfgNow.externalAgentsEnabled !== false,
+        defaultAgentEnv,
+        effectiveDefaultEnv,
       }
       return reply
     },

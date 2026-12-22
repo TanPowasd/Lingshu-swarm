@@ -93,7 +93,22 @@ import {
   installOwnedPathsGuard,
   resolveManagedWorktreeRoots,
 } from '../src/worktree.js'
-import { verifyAndLand, cleanupShadowTree } from '../src/shadow.js'
+import { verifyAndLand, verifyAndLandBatch, cleanupShadowTree } from '../src/shadow.js'
+import { EnvironmentProbeCache, computeEffectiveDefaultEnv, isDefaultWslAllowedByHost } from '../src/adapter/env-probes.js'
+import { registerSwarmTools, type SwarmToolsDeps } from '../src/adapter/tool-adapter.js'
+import { spawnWorkerImpl, type LifecycleCallbacks } from '../src/modules/orchestrator/lifecycle.js'
+import type { OrchestratorContext } from '../src/modules/orchestrator/types.js'
+import type { ExternalCliWorkerRunner } from '../src/modules/runners/index.js'
+import type { ProcShellService, ProcWslService } from '../src/modules/proc/index.js'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { isCommandWslCompatible } from '../src/modules/shadow-verify/index.js'
+import {
+  convertOpenAiChatBodyToGenerateOptions,
+  createOpenAiSseState,
+  streamChunkToOpenAiSseEvents,
+  toOpenAiWireUsage,
+} from '../src/modules/runners/index.js'
 
 // ---------------------------------------------------------------------------
 // Test Helpers
@@ -1872,5 +1887,491 @@ describe('Phase E: microkernel & modularity permanent architecture gates', () =>
     expect(ok.ok).toBe(true)
     if (ok.ok) expect(ok.value).toEqual({ paused: 's1' })
     reg.dispose()
+  })
+})
+
+describe('Default-WSL2 A1-Plus: 5-gate host routing, command compat, zero-secret wire & tariff', () => {
+  it('enforces computeEffectiveDefaultEnv & isDefaultWslAllowedByHost 5-gate matrix and safe fallback', () => {
+    const makeRootAgent = (provider: string | undefined, hasShell: boolean) => ({
+      model: { current: () => (provider !== undefined ? { provider } : undefined) },
+      ctx: { get: (name: string) => (name === 'shell' && hasShell ? {} : undefined) },
+    })
+
+    if (process.platform === 'win32') {
+      // computeEffectiveDefaultEnv: default 'auto' prefers WSL2 when available & isolatedEnvReady
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'auto' }, { available: true, isolatedEnvReady: true })).toBe('wsl')
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'wsl' }, { available: true, isolatedEnvReady: true })).toBe('wsl')
+      // Fallback paths -> 'host'
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'auto' }, { available: true, isolatedEnvReady: false })).toBe('host')
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'auto' }, { available: false, isolatedEnvReady: false })).toBe('host')
+      expect(computeEffectiveDefaultEnv({ wslEnabled: false, defaultAgentEnv: 'auto' }, { available: true, isolatedEnvReady: true })).toBe('host')
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'host' }, { available: true, isolatedEnvReady: true })).toBe('host')
+
+      // isDefaultWslAllowedByHost: real provider + shell passes; mock/test or missing shell blocked in 'auto'
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'auto' }, makeRootAgent('muyusvip', true))).toBe(true)
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'auto' }, makeRootAgent('mock', true))).toBe(false)
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'auto' }, makeRootAgent('test', true))).toBe(false)
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'auto' }, makeRootAgent('muyusvip', false))).toBe(false)
+      // Explicit 'wsl' bypasses mock/shell gate for dedicated bridge testing; 'host' or wslEnabled:false always false
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'wsl' }, makeRootAgent('mock', false))).toBe(true)
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'host' }, makeRootAgent('muyusvip', true))).toBe(false)
+      expect(isDefaultWslAllowedByHost({ wslEnabled: false, defaultAgentEnv: 'wsl' }, makeRootAgent('muyusvip', true))).toBe(false)
+    } else {
+      // POSIX / Linux / WSL2 never double-nests into WSL2
+      expect(computeEffectiveDefaultEnv({ wslEnabled: true, defaultAgentEnv: 'auto' }, { available: true, isolatedEnvReady: true })).toBe('host')
+      expect(isDefaultWslAllowedByHost({ wslEnabled: true, defaultAgentEnv: 'wsl' }, makeRootAgent('muyusvip', true))).toBe(false)
+    }
+  })
+
+  it('classifies isCommandWslCompatible accurately across POSIX commands, Win32 syntax & native node_modules', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-wsl-compat-'))
+    try {
+      expect(isCommandWslCompatible('', dir)).toBe(false)
+      expect(isCommandWslCompatible('node --test', dir)).toBe(true)
+      expect(isCommandWslCompatible('echo ok && "node" -v', dir)).toBe(true)
+      expect(isCommandWslCompatible('npm test', dir)).toBe(true)
+
+      // PowerShell / Win32-specific syntax forces fallback to pwsh7
+      expect(isCommandWslCompatible('C:\\tools\\run.exe', dir)).toBe(false)
+      expect(isCommandWslCompatible('pwsh ./scripts/verify.ps1', dir)).toBe(false)
+      expect(isCommandWslCompatible('$env:FOO=1; node --test', dir)).toBe(false)
+      expect(isCommandWslCompatible('& "node" --version', dir)).toBe(false)
+
+      // Win32 native node_modules blocks npm/vitest/tsc under WSL, while pure `node --test` remains compatible
+      mkdirSync(join(dir, 'node_modules', '@esbuild', 'win32-x64'), { recursive: true })
+      expect(isCommandWslCompatible('npm test', dir)).toBe(false)
+      expect(isCommandWslCompatible('vitest run', dir)).toBe(false)
+      expect(isCommandWslCompatible('tsc --noEmit', dir)).toBe(false)
+      expect(isCommandWslCompatible('node --test', dir)).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('translates OpenAI chat bodies & DSH StreamChunks (reasoning, tool-call, usage) over wsl-llm-wire and prices deepseek-v4.1-flash', () => {
+    const route = { provider: 'muyusvip', model: 'deepseek-v4.1-flash' }
+    const genOpts = convertOpenAiChatBodyToGenerateOptions({
+      messages: [
+        { role: 'system', content: 'sys prompt' },
+        { role: 'user', content: 'hi' },
+        {
+          role: 'assistant',
+          reasoning_content: 'think first',
+          content: 'calling tool',
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+      ],
+      tools: [{ type: 'function', function: { name: 'read_file', description: 'read', parameters: { type: 'object' } } }],
+      max_completion_tokens: 256,
+    }, route)
+    expect(genOpts.provider).toBe('muyusvip')
+    expect(genOpts.model).toBe('deepseek-v4.1-flash')
+    expect(genOpts.system).toBe('sys prompt')
+    expect(genOpts.maxTokens).toBe(256)
+    expect(genOpts.tools).toHaveLength(1)
+    expect(genOpts.messages).toHaveLength(3)
+
+    const wireUsage = toOpenAiWireUsage({
+      inputTokens: 100,
+      cacheReadTokens: 400,
+      outputTokens: 50,
+      reasoningTokens: 20,
+    })
+    expect(wireUsage).toEqual({
+      prompt_tokens: 500,
+      completion_tokens: 50,
+      total_tokens: 550,
+      prompt_tokens_details: { cached_tokens: 400 },
+      completion_tokens_details: { reasoning_tokens: 20 },
+    })
+
+    const sse = createOpenAiSseState('deepseek-v4.1-flash', true)
+    const r = streamChunkToOpenAiSseEvents({ type: 'reasoning-delta', index: 0, text: 'step1' }, sse)
+    const t = streamChunkToOpenAiSseEvents({ type: 'text-delta', index: 0, text: 'answer' }, sse)
+    const tc = streamChunkToOpenAiSseEvents({
+      type: 'tool-call-delta',
+      index: 0,
+      id: 'call_9' as never,
+      name: 'bash',
+      argumentsDelta: '{"cmd":',
+    }, sse)
+    // Second delta repeats `name` (as `dsh-llm-pi-ai` does) -> MUST omit `name` & `id` in SSE delta!
+    const tc2 = streamChunkToOpenAiSseEvents({
+      type: 'tool-call-delta',
+      index: 0,
+      id: 'call_9' as never,
+      name: 'bash',
+      argumentsDelta: '"ls"}',
+    }, sse)
+    // Zero-delta tool call arriving only at `block-end` -> MUST emit full tool call object once!
+    const tcZero = streamChunkToOpenAiSseEvents({
+      type: 'block-end',
+      index: 1,
+      block: {
+        type: 'tool-call',
+        id: 'call_zero' as never,
+        name: 'pwd',
+        arguments: '{}',
+      },
+    }, sse)
+    const u = streamChunkToOpenAiSseEvents({
+      type: 'usage',
+      usage: { inputTokens: 10, cacheReadTokens: 90, outputTokens: 20, reasoningTokens: 5 },
+    }, sse)
+    const f = streamChunkToOpenAiSseEvents({ type: 'finish', reason: { kind: 'tool-calls' } }, sse)
+
+    expect(r.events).toHaveLength(1)
+    expect(r.events[0]).toContain('"role":"assistant"')
+    expect(r.events[0]).toContain('"reasoning_content":"step1"')
+    expect(t.events[0]).toContain('"content":"answer"')
+    expect(t.events[0]).not.toContain('"role":"assistant"')
+    expect(tc.events[0]).toContain('"name":"bash"')
+    expect(tc.events[0]).toContain('"id":"call_9"')
+    expect(tc2.events[0]).not.toContain('"name"')
+    expect(tc2.events[0]).not.toContain('"id":"call_9"')
+    expect(tc2.events[0]).toContain('"\\"ls\\"}"')
+    expect(tcZero.events).toHaveLength(1)
+    expect(tcZero.events[0]).toContain('"id":"call_zero"')
+    expect(tcZero.events[0]).toContain('"name":"pwd"')
+    expect(tcZero.events[0]).toContain('"arguments":"{}"')
+    expect(u.events).toHaveLength(0)
+    expect(f.done).toBe(true)
+    expect(f.events.some(e => e.includes('"finish_reason":"tool_calls"'))).toBe(true)
+    expect(f.events.some(e => e.includes('"cached_tokens":90'))).toBe(true)
+    expect(f.events.at(-1)).toBe('data: [DONE]\n\n')
+
+    // Official off-peak tariff for deepseek-v4.1-flash ($0.15 / $0.003 / $0.60 per 1M)
+    const tariff = resolveRouteTariff('muyusvip', 'deepseek-v4.1-flash')
+    expect(tariff).toEqual({
+      inputPerMillionUsd: 0.15,
+      cachedInputPerMillionUsd: 0.003,
+      outputPerMillionUsd: 0.6,
+    })
+  })
+
+  it('normalizes double-escaped literal \\n in SwarmStore.appendBoardPost while preserving backtick code blocks', async () => {
+    const { session } = makeRealSession('s-nl-norm')
+    let projected: SwarmProjectionState = swarmProjectionDefinition.init()
+    let summaryState: SwarmSummaryInternalState = swarmSummaryProjectionDefinition.init()
+    const fakeCtx = {
+      sessionProjections: {
+        async register(def: { key: string }) {
+          if (def.key === SUMMARY_PROJECTION_KEY) {
+            return { stateOf: () => summaryState, async dispose() {} }
+          }
+          return { stateOf: () => projected, async dispose() {} }
+        },
+      },
+    } as unknown as Context
+    const store = new SwarmStore(fakeCtx)
+    await store.init()
+
+    const escaped = '第一行\\n\\n## 所有权\\n保留行内 `a\\nb` 与围栏 ```ts\\nconst x = "1\\n2"\\n```\\n完成'
+    const post = store.appendBoardPost(session, {
+      handoffId: 'h-nl',
+      author: 'coordinator',
+      authorRole: 'coordinator',
+      text: escaped,
+      ts: 1_766_000_000_000,
+    })
+    expect(post.text).toContain('第一行\n\n## 所有权\n')
+    expect(post.text).toContain('`a\\nb`')
+    expect(post.text).toContain('```ts\\nconst x = "1\\n2"\\n```')
+    expect(post.text.endsWith('\n完成')).toBe(true)
+
+    // Mixed text already containing a real newline is untouched verbatim
+    const mixed = '真实换行\n保留字面量\\n'
+    const post2 = store.appendBoardPost(session, {
+      handoffId: 'h-nl',
+      author: 'coordinator',
+      authorRole: 'coordinator',
+      text: mixed,
+      ts: 1_766_000_000_001,
+    })
+    expect(post2.text).toBe(mixed)
+  })
+
+  it('batches cross-module worktrees atomically in verifyAndLandBatch and aborts cleanly with zero writes on conflict', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-batch-land-'))
+    try {
+      const repoDir = join(dir, 'repo')
+      mkdirSync(join(repoDir, 'src'), { recursive: true })
+      mkdirSync(join(repoDir, 'test'), { recursive: true })
+      writeFileSync(join(repoDir, 'package.json'), JSON.stringify({ name: 'batch-demo', type: 'module' }, null, 2))
+      writeFileSync(join(repoDir, 'src', 'modA.mjs'), 'export const a = () => 0\n')
+      writeFileSync(join(repoDir, 'src', 'modB.mjs'), 'export const b = () => 0\n')
+      writeFileSync(
+        join(repoDir, 'test', 'smoke.test.mjs'),
+        "import assert from 'node:assert/strict'\nimport { a } from '../src/modA.mjs'\nimport { b } from '../src/modB.mjs'\nassert.equal(a() + b(), 42)\n",
+      )
+      git(repoDir, ['init', '-b', 'main'])
+      git(repoDir, ['config', 'user.email', 'qa@example.com'])
+      git(repoDir, ['config', 'user.name', 'QA'])
+      git(repoDir, ['add', '.'])
+      git(repoDir, ['commit', '-m', 'init'])
+
+      const wm = new SwarmWorktreeManager()
+      const treeA = await wm.createTree(repoDir, 'worker-a')
+      const treeB = await wm.createTree(repoDir, 'worker-b')
+      writeFileSync(join(treeA.workspacePath, 'src', 'modA.mjs'), 'export const a = () => 20\n')
+      writeFileSync(join(treeB.workspacePath, 'src', 'modB.mjs'), 'export const b = () => 22\n')
+
+      // Single-slice verify fails because smoke.test.mjs requires both modA and modB together
+      const single = await verifyAndLand({
+        rootCwd: repoDir,
+        member: { name: 'worker-a', workspaceMode: 'tree', workspacePath: treeA.workspacePath, baseSha: treeA.baseSha },
+        worktrees: wm,
+        verifyCommand: 'node test/smoke.test.mjs',
+      })
+      expect(single.ok).toBe(false)
+      expect(readFileSync(join(repoDir, 'src', 'modA.mjs'), 'utf8')).toContain('0')
+
+      // Batch shadow verify merges both slices once, passes, and lands both atomically
+      const batch = await verifyAndLandBatch({
+        rootCwd: repoDir,
+        members: [
+          { name: 'worker-a', workspaceMode: 'tree', workspacePath: treeA.workspacePath, baseSha: treeA.baseSha },
+          { name: 'worker-b', workspaceMode: 'tree', workspacePath: treeB.workspacePath, baseSha: treeB.baseSha },
+        ],
+        worktrees: wm,
+        verifyCommand: 'node test/smoke.test.mjs',
+      })
+      expect(batch.ok).toBe(true)
+      expect(batch.results).toHaveLength(2)
+      expect(readFileSync(join(repoDir, 'src', 'modA.mjs'), 'utf8')).toContain('20')
+      expect(readFileSync(join(repoDir, 'src', 'modB.mjs'), 'utf8')).toContain('22')
+
+      // Same-line conflict between two members aborts with zero writes onto rootCwd
+      const treeC = await wm.createTree(repoDir, 'bad-c')
+      const treeD = await wm.createTree(repoDir, 'bad-d')
+      writeFileSync(join(treeC.workspacePath, 'src', 'modA.mjs'), 'export const a = () => 111\n')
+      writeFileSync(join(treeD.workspacePath, 'src', 'modA.mjs'), 'export const a = () => 222\n')
+      const conflict = await verifyAndLandBatch({
+        rootCwd: repoDir,
+        members: [
+          { name: 'bad-c', workspaceMode: 'tree', workspacePath: treeC.workspacePath, baseSha: treeC.baseSha },
+          { name: 'bad-d', workspaceMode: 'tree', workspacePath: treeD.workspacePath, baseSha: treeD.baseSha },
+        ],
+        worktrees: wm,
+        verifyCommand: 'node test/smoke.test.mjs',
+      })
+      expect(conflict.ok).toBe(false)
+      expect(readFileSync(join(repoDir, 'src', 'modA.mjs'), 'utf8')).toContain('20')
+
+      await cleanupShadowTree(repoDir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it('awaits EnvironmentProbeCache.waitForInitialWslProbe single-flight and falls back cleanly on timeout', async () => {
+    const mkShell = (): ProcShellService => ({
+      probePwshEnvironment: async () => ({
+        required: false,
+        available: true,
+        bundled: false,
+        utf8Locked: true,
+        fallbackBlocked: false,
+        shadowEngine: process.platform === 'win32' ? 'pwsh7' : 'posix-sh',
+        checkedAt: Date.now(),
+      }),
+    } as unknown as ProcShellService)
+
+    // 1) Single-flight deduplication: two concurrent callers trigger only one WSL probe
+    let calls = 0
+    let resolveProbe!: (value: {
+      platform: 'win32' | 'linux' | 'darwin' | 'other'
+      inWsl: boolean
+      enabled: boolean
+      available: boolean
+      distro: string
+      isolatedEnvReady: boolean
+      checkedAt: number
+    }) => void
+    const deferredWsl = {
+      probeWslEnvironment: () => {
+        calls += 1
+        return new Promise((res) => { resolveProbe = res })
+      },
+    } as unknown as ProcWslService
+
+    const cache = new EnvironmentProbeCache(() => ({ ...DEFAULT_SWARM_CONFIG }), mkShell(), deferredWsl)
+    const p1 = cache.waitForInitialWslProbe(12_000)
+    const p2 = cache.waitForInitialWslProbe(12_000)
+    await Promise.resolve()
+    resolveProbe({
+      platform: 'win32',
+      inWsl: false,
+      enabled: true,
+      available: true,
+      distro: 'Ubuntu-24.04',
+      isolatedEnvReady: true,
+      checkedAt: Date.now(),
+    })
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(calls).toBe(1)
+    expect(r1.available).toBe(true)
+    expect(r1.isolatedEnvReady).toBe(true)
+    expect(r2.isolatedEnvReady).toBe(true)
+    cache.dispose()
+
+    // 2) Timeout fallback returns safely without throwing/hanging
+    const hangingWsl = {
+      probeWslEnvironment: () => new Promise(() => {}),
+    } as unknown as ProcWslService
+    const timeoutCache = new EnvironmentProbeCache(() => ({ ...DEFAULT_SWARM_CONFIG }), mkShell(), hangingWsl)
+    const timedOut = await timeoutCache.waitForInitialWslProbe(120)
+    expect(timedOut.available).toBe(false)
+    expect(timedOut.error).toContain('超时')
+    timeoutCache.dispose()
+  }, 20_000)
+
+  it('enforces strict read_board since/nextSince cursor boundaries and preserves deliveredSeq on targeted seqs reads', async () => {
+    const { session } = makeRealSession('s-read-cursor')
+    const posts = [
+      { seq: 1, handoffId: 'h-cur', author: 'coordinator', authorRole: 'coordinator' as const, tag: 'info' as const, text: 'p1', mentions: [], screenshots: [], channel: 'main', ts: 1 },
+      { seq: 2, handoffId: 'h-cur', author: 'w1', authorRole: 'worker' as const, tag: 'info' as const, text: 'p2', mentions: [], screenshots: [], channel: 'main', ts: 2 },
+      { seq: 3, handoffId: 'h-cur', author: 'w2', authorRole: 'worker' as const, tag: 'done' as const, text: 'p3', mentions: [], screenshots: [], channel: 'main', ts: 3 },
+    ]
+    const delivered: number[] = []
+    const registered = new Map<string, { execute: (args: Record<string, unknown>, exec: ToolRunContext) => Promise<unknown> }>()
+
+    const targetCtx = {
+      tools: {
+        register(tool: { name: string; execute: (args: Record<string, unknown>, exec: ToolRunContext) => Promise<unknown> }) {
+          registered.set(tool.name, tool)
+          return () => { registered.delete(tool.name) }
+        },
+      },
+    } as unknown as Context
+    const rootAgent = { id: 'coord-id', session } as unknown as Agent
+    const deps = {
+      store: {
+        getState: () => ({
+          handoffId: 'h-cur',
+          status: 'active',
+          boardHeadSeq: 3,
+          members: [],
+          plan: [],
+        }),
+        readAllBoardPosts: async () => posts,
+      },
+      board: {
+        recordDeliveredSeq: (_agentId: string, seq: number) => { delivered.push(seq) },
+      },
+    } as unknown as SwarmToolsDeps
+
+    const dispose = registerSwarmTools(targetCtx, rootAgent, 'coordinator', 'coordinator', deps)
+    const readTool = registered.get('read_board')!
+    const execCtx = { agent: rootAgent } as unknown as ToolRunContext
+
+    const page1 = await readTool.execute({ since: 1, limit: 1 }, execCtx) as {
+      head: number; since: number; nextSince: number; count: number; hasMore: boolean; posts: Array<{ seq: number }>
+    }
+    expect(page1.head).toBe(3)
+    expect(page1.since).toBe(1)
+    expect(page1.nextSince).toBe(2)
+    expect(page1.count).toBe(1)
+    expect(page1.hasMore).toBe(true)
+    expect(page1.posts.map(p => p.seq)).toEqual([2])
+
+    const page2 = await readTool.execute({ since: page1.nextSince, limit: 5 }, execCtx) as typeof page1
+    expect(page2.since).toBe(2)
+    expect(page2.nextSince).toBe(3)
+    expect(page2.count).toBe(1)
+    expect(page2.hasMore).toBe(false)
+    expect(page2.posts.map(p => p.seq)).toEqual([3])
+
+    const empty = await readTool.execute({ since: 3 }, execCtx) as typeof page1
+    expect(empty.count).toBe(0)
+    expect(empty.hasMore).toBe(false)
+    expect(empty.nextSince).toBe(3)
+    expect(empty.posts).toEqual([])
+
+    const deliveredBeforeTargeted = delivered.length
+    const targeted = await readTool.execute({ seqs: [1, 3] }, execCtx) as typeof page1
+    expect(targeted.posts.map(p => p.seq)).toEqual([1, 3])
+    expect(targeted.nextSince).toBe(3)
+    expect(delivered.length).toBe(deliveredBeforeTargeted)
+
+    dispose()
+  })
+
+  it('allows built-in wsl:dsh via spawnWorkerImpl when externalAgentsEnabled is false while still rejecting codex/claude', async () => {
+    const { session } = makeRealSession('s-ext-guard')
+    const upserted: RosterMember[] = []
+    const rootAgent = {
+      id: 'coord-ext-guard',
+      session,
+      model: { current: () => ({ provider: 'muyusvip', model: 'deepseek-v4.1-flash' }) },
+      ctx: { get: () => undefined },
+    } as unknown as Agent
+
+    const oc = {
+      store: {
+        isReady: () => true,
+        getState: () => ({
+          handoffId: 'h-ext-guard',
+          status: 'active',
+          boardHeadSeq: 0,
+          members: [...upserted],
+          plan: [],
+        }),
+        upsertMember: (_sess: unknown, _hid: string, m: RosterMember) => { upserted.push(m) },
+      },
+      getConfig: () => ({ ...DEFAULT_SWARM_CONFIG, externalAgentsEnabled: false }),
+      getCliRunner: () => ({} as unknown as ExternalCliWorkerRunner),
+      isExternalSpec: (spec: { env: string; kind: string }) => spec.kind !== 'dsh' || spec.env === 'wsl',
+      isDisposed: () => false,
+      keyOf: (rootId: string, memberName: string) => `${rootId}:${memberName}`,
+      spawningKeys: new Set<string>(),
+      registerRoot: () => {},
+    } as unknown as OrchestratorContext
+
+    const cbs: LifecycleCallbacks = {
+      dispatchMessage: async () => {},
+      scheduleDrain: () => {},
+      startExternalTurn: () => {},
+      stopExternalWorker: async () => {},
+    } as unknown as LifecycleCallbacks
+
+    // Built-in `wsl:dsh` MUST bypass the third-party `externalAgentsEnabled: false` gate
+    const wslRes = await spawnWorkerImpl(oc, {
+      rootAgent,
+      handoffId: 'h-ext-guard',
+      name: 'w-wsl-dsh',
+      role: 'worker',
+      spawnedBy: 'coordinator',
+      workspaceMode: 'tree',
+      workspacePath: '/home/u/.lingshu-swarm-clean/wt/w-wsl-dsh',
+      agent: 'wsl:dsh',
+    }, cbs)
+    expect(wslRes.member.name).toBe('w-wsl-dsh')
+    expect(wslRes.member.agentRuntime).toBe('wsl:dsh')
+    expect(wslRes.member.agentEnv).toBe('wsl')
+
+    // Third-party external CLIs (`codex`, `claude`) MUST still be blocked
+    await expect(spawnWorkerImpl(oc, {
+      rootAgent,
+      handoffId: 'h-ext-guard',
+      name: 'w-codex',
+      role: 'worker',
+      spawnedBy: 'coordinator',
+      workspaceMode: 'tree',
+      workspacePath: '/tmp/wt-codex',
+      agent: 'codex',
+    }, cbs)).rejects.toThrow(/externalAgentsEnabled:\s*false/i)
+
+    await expect(spawnWorkerImpl(oc, {
+      rootAgent,
+      handoffId: 'h-ext-guard',
+      name: 'w-claude',
+      role: 'worker',
+      spawnedBy: 'coordinator',
+      workspaceMode: 'tree',
+      workspacePath: '/tmp/wt-claude',
+      agent: 'claude',
+    }, cbs)).rejects.toThrow(/externalAgentsEnabled:\s*false/i)
   })
 })

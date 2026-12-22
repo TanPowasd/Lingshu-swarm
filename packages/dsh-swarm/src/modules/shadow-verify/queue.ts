@@ -7,10 +7,10 @@
  * @module dsh-swarm/modules/shadow-verify/queue
  */
 
-import { existsSync, lstatSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { SwarmEventBus } from '../../kernel/index.js'
-import type { LandResult, RosterMember, ShadowVerifyStatus } from '../../protocol/index.js'
+import type { DefaultAgentEnv, LandResult, RosterMember, ShadowVerifyStatus } from '../../protocol/index.js'
 import { execDualEngineCommand, smartPruneCommandOutput, type ShellEngine } from '../proc/index.js'
 import {
   copySmallUntrackedFiles,
@@ -25,10 +25,10 @@ import {
 } from '../workspace/index.js'
 import { detectShadowVerifyCommand } from './detect.js'
 
-const INTEGRATION_SUBDIR = 'integration'
-const SWARM_DIR = '.dsh-swarm'
-const LOGS_SUBDIR = 'logs'
-const DEFAULT_VERIFY_TIMEOUT_MS = 120_000
+export const INTEGRATION_SUBDIR = 'integration'
+export const SWARM_DIR = '.dsh-swarm'
+export const LOGS_SUBDIR = 'logs'
+export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000
 const MAX_TAIL_LINE_CHARS = 240
 
 /** Dedicated per-repo queue serializing shadow integration runs independently of `repoLocks`. */
@@ -63,6 +63,12 @@ export interface VerifyAndLandParams {
   readonly requirePwsh7?: boolean
   /** Override raw verification log directory (default `<rootCwd>/.dsh-swarm/logs`). */
   readonly logDir?: string
+  /** Whether WSL2 execution backend is enabled in plugin config (default `true`). */
+  readonly wslEnabled?: boolean
+  /** Default execution environment preference (`'auto' | 'wsl' | 'host'`). */
+  readonly defaultAgentEnv?: DefaultAgentEnv
+  /** Whether WSL2 runtime is probed ready on this Windows host. */
+  readonly wslAvailable?: boolean
 }
 
 function cmpPath(p: string): string {
@@ -70,7 +76,7 @@ function cmpPath(p: string): string {
   return process.platform === 'win32' ? s.toLowerCase() : s
 }
 
-function isSamePathMaybeWsl(a: string, b: string): boolean {
+export function isSamePathMaybeWsl(a: string, b: string): boolean {
   if (process.platform === 'win32' && a.startsWith('/')) return false
   return cmpPath(a) === cmpPath(b)
 }
@@ -84,7 +90,7 @@ function lstatExists(targetPath: string): boolean {
   }
 }
 
-async function withShadowLock<T>(rootCwd: string, fn: () => Promise<T>): Promise<T> {
+export async function withShadowLock<T>(rootCwd: string, fn: () => Promise<T>): Promise<T> {
   const key = cmpPath(rootCwd)
   const prev = shadowLocks.get(key) ?? Promise.resolve()
   let release!: () => void
@@ -108,7 +114,7 @@ export function resolveShadowTreePath(rootCwd: string): string {
     : join(roots.rootCwd, SWARM_DIR, INTEGRATION_SUBDIR)
 }
 
-function emitShadowStatus(
+export function emitShadowStatus(
   telemetry: ShadowTelemetrySink | undefined,
   events: SwarmEventBus | undefined,
   rootSessionId: string | undefined,
@@ -119,12 +125,12 @@ function emitShadowStatus(
   events?.emit('shadow:status', { sessionId: rootSessionId, status, ts: Date.now() })
 }
 
-function truncateLine(line: string): string {
+export function truncateLine(line: string): string {
   const clean = line.replace(/\r$/, '')
   return clean.length <= MAX_TAIL_LINE_CHARS ? clean : `${clean.slice(0, Math.max(0, MAX_TAIL_LINE_CHARS - 1))}…`
 }
 
-function extractTailLines(combined: string, logDir?: string, label?: string): string[] {
+export function extractTailLines(combined: string, logDir?: string, label?: string): string[] {
   return smartPruneCommandOutput(combined, {
     maxChars: 4_000,
     maxTailLines: 30,
@@ -134,16 +140,64 @@ function extractTailLines(combined: string, logDir?: string, label?: string): st
   }).tailLines
 }
 
-function resolveDefaultEngine(
+const WIN32_SYNTAX_RE = /(?:^|[\s"'=])[A-Za-z]:\\|\.(?:ps1|cmd|bat|exe)(?=[\s"']|$)|\$env:|(?<!&)&(?!&)\s*["']/i
+const USES_NODE_PM_RE = /(?:^|[\s;&|])(?:npm|pnpm|npx|vitest|tsc)(?=[\s;&|]|$)/i
+const WIN32_NATIVE_PKG_RE = /(?:^|-)win32-/i
+
+function hasWin32NativeNodeModules(rootCwd: string): boolean {
+  const nmDir = join(rootCwd, 'node_modules')
+  if (!existsSync(nmDir)) return false
+  for (const scope of ['@esbuild', '@swc', '@rollup']) {
+    const scopeDir = join(nmDir, scope)
+    if (!existsSync(scopeDir)) continue
+    try {
+      if (readdirSync(scopeDir, { encoding: 'utf8' }).some(entry => WIN32_NATIVE_PKG_RE.test(entry))) {
+        return true
+      }
+    } catch {
+      // ignore unreadable scope directory
+    }
+  }
+  const binDir = join(nmDir, '.bin')
+  if (existsSync(binDir)) {
+    try {
+      if (readdirSync(binDir, { encoding: 'utf8' }).some(entry => entry.toLowerCase().endsWith('.cmd'))) {
+        return true
+      }
+    } catch {
+      // ignore unreadable .bin directory
+    }
+  }
+  return false
+}
+
+/**
+ * Check whether a shadow verification command can safely run under `wsl-bash` from Windows
+ * without PowerShell/Win32 syntax mismatches or Windows-native `node_modules` ABI crashes.
+ */
+export function isCommandWslCompatible(command: string, rootCwd: string): boolean {
+  const trimmed = command.trim()
+  if (!trimmed) return false
+  if (WIN32_SYNTAX_RE.test(trimmed)) return false
+  if (USES_NODE_PM_RE.test(trimmed) && hasWin32NativeNodeModules(rootCwd)) return false
+  return true
+}
+
+export function resolveDefaultEngine(
   explicitEngine: ShellEngine | undefined,
   member: VerifyAndLandParams['member'],
+  resolvedCommand: string,
+  rootCwd: string,
+  opts: { readonly wslEnabled?: boolean; readonly defaultAgentEnv?: DefaultAgentEnv; readonly wslAvailable?: boolean },
 ): ShellEngine {
   if (explicitEngine) return explicitEngine
-  if (process.platform === 'win32') {
-    if (member.agentEnv === 'wsl' || (member.workspacePath?.startsWith('/') ?? false)) return 'wsl-bash'
-    return 'pwsh7'
+  if (process.platform !== 'win32') return 'posix-sh'
+  if (member.agentEnv === 'wsl' || (member.workspacePath?.startsWith('/') ?? false)) return 'wsl-bash'
+  const wslEnabled = opts.wslEnabled ?? true
+  if (wslEnabled && opts.defaultAgentEnv !== 'host' && opts.wslAvailable === true && isCommandWslCompatible(resolvedCommand, rootCwd)) {
+    return 'wsl-bash'
   }
-  return 'posix-sh'
+  return 'pwsh7'
 }
 
 async function removeShadowWorktreeDir(rootCwd: string, shadowPath: string): Promise<void> {
@@ -161,7 +215,7 @@ async function removeShadowWorktreeDir(rootCwd: string, shadowPath: string): Pro
   await runGit(rootCwd, ['worktree', 'prune'])
 }
 
-async function syncShadowTreeToRoot(
+export async function syncShadowTreeToRoot(
   rootCwd: string,
   shadowPath: string,
   headSha: string,
@@ -230,6 +284,9 @@ export async function verifyAndLand(params: VerifyAndLandParams): Promise<LandRe
     pwsh7Path,
     requirePwsh7,
     logDir,
+    wslEnabled,
+    defaultAgentEnv,
+    wslAvailable,
   } = params
 
   const isWslRemote = process.platform === 'win32'
@@ -267,7 +324,11 @@ export async function verifyAndLand(params: VerifyAndLandParams): Promise<LandRe
     return worktrees.landTree(rootCwd, member.name, member.workspacePath, member.baseSha, { includeFiles })
   }
 
-  const resolvedEngine = resolveDefaultEngine(explicitEngine, member)
+  const resolvedEngine = resolveDefaultEngine(explicitEngine, member, resolvedCommand, rootCwd, {
+    wslEnabled,
+    defaultAgentEnv,
+    wslAvailable,
+  })
   const resolvedLogDir = logDir ?? join(rootCwd, SWARM_DIR, LOGS_SUBDIR)
 
   return withShadowLock(rootCwd, async () => {

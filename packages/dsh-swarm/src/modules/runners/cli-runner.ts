@@ -12,6 +12,7 @@ import { resolveRouteTariff } from '../router/index.js'
 import { runAcpTurn, type ActiveExternalEntry } from './acp-runner.js'
 import { collectChangedFilesAfterTurn, snapshotDirtyFiles } from './clean-tree.js'
 import { buildCliCommand, parseCliStreamEvent } from './cli-command.js'
+import { runWslBridgedDshTurn } from './wsl-llm-bridge.js'
 import {
   computeUsageCostUsd,
   type ExternalWorkerTurnInput,
@@ -101,6 +102,19 @@ export class ExternalCliWorkerRunner implements WorkerRunner {
       })
     }
 
+    if (
+      spec.kind === 'dsh'
+      && spec.env === 'wsl'
+      && process.platform === 'win32'
+      && input.llm !== undefined
+      && input.route !== undefined
+    ) {
+      return runWslBridgedDshTurn({
+        activeProcs: this.activeProcs,
+        key, input, llm: input.llm, route: input.route, readOnly, beforeDirty, wslTarget, startedAt, timeoutMs,
+      })
+    }
+
     const resolvedCmd = plan.useWsl
       ? { executable: plan.executable, args: plan.args }
       : resolveWin32Command(plan.executable, plan.args, plan.env)
@@ -114,6 +128,7 @@ export class ExternalCliWorkerRunner implements WorkerRunner {
       let stdoutOverflow = false
       let stderrText = ''
       let summaryText = ''
+      let finalText = ''
       let externalSessionId = input.resumeId
       let lastError: string | undefined
       let lastToolName: string | undefined
@@ -176,6 +191,7 @@ export class ExternalCliWorkerRunner implements WorkerRunner {
           if (summaryText.length > MAX_SUMMARY_CHARS * 2) summaryText = summaryText.slice(-MAX_SUMMARY_CHARS)
           input.telemetry?.recordStreamActivity(input.rootSessionId, input.memberName, 'streaming')
         }
+        if (ev.finalText) finalText = ev.finalText
         if (ev.usage) {
           const tariff = resolveRouteTariff(spec.kind, spec.id, input.providerPricing)
           input.telemetry?.recordTokenUsage(
@@ -251,7 +267,7 @@ export class ExternalCliWorkerRunner implements WorkerRunner {
           ok: !cancelled && !spawnErr && !timedOut && !readOnlyViolation && exitCode === 0 && !lastError,
           exitCode,
           ...(externalSessionId ? { externalSessionId } : {}),
-          summaryText: summaryText.trim().slice(-MAX_SUMMARY_CHARS),
+          summaryText: (finalText || summaryText).trim().slice(-MAX_SUMMARY_CHARS),
           changedFiles,
           readOnlyViolation,
           ...(cancelled ? { cancelled: true } : {}),

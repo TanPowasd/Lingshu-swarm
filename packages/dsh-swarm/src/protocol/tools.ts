@@ -148,9 +148,10 @@ export interface ParsedAgentRuntime {
 const ACP_SERVER_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/
 
 /**
- * Pure parser normalizing an `agent` runner spec (e.g. `'dsh'`, `'claude'`, `'codex'`,
- * `'gemini'`, `'opencode'`, `'acp:<id>'`, `'wsl:dsh'`, `'wsl:claude'`, `'wsl:codex'`,
- * `'wsl:gemini'`, `'wsl:opencode'`, `'wsl:acp:<id>'`).
+ * Pure parser normalizing an `agent` runner spec (e.g. `'dsh'`, `'host:dsh'`, `'claude'`,
+ * `'codex'`, `'gemini'`, `'opencode'`, `'acp:<id>'`, `'wsl:dsh'`, `'wsl:claude'`,
+ * `'wsl:codex'`, `'wsl:gemini'`, `'wsl:opencode'`, `'wsl:acp:<id>'`).
+ * Optional `'host:'` prefix explicitly pins the host environment without changing the canonical `id`.
  * Returns `{ id: 'dsh', kind: 'dsh', env: 'host' }` when omitted/empty, or `null` when invalid.
  */
 export function parseAgentRuntimeSpec(raw?: string): ParsedAgentRuntime | null {
@@ -168,6 +169,9 @@ export function parseAgentRuntimeSpec(raw?: string): ParsedAgentRuntime | null {
   if (rest.startsWith('wsl:')) {
     env = 'wsl'
     rest = rest.slice(4)
+  } else if (rest.startsWith('host:')) {
+    env = 'host'
+    rest = rest.slice(5)
   }
   const prefix = env === 'wsl' ? 'wsl:' : ''
 

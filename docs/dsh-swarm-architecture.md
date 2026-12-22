@@ -10,19 +10,19 @@
 
 ## 0. Implemented Phase E Microkernel Architecture (Production Layout)
 
-Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` files into a zero-circular-dependency **modular microkernel** while keeping the browser UI (`src/client.tsx`, `src/ui/*`, 4 CSS layers), all `27` external `/dsh-swarm` RPCs, and all LLM tool schemas `100%` backward-compatible (`133/133` tests across `9` suites on both Windows and WSL2 ext4).
+Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` files into a zero-circular-dependency **modular microkernel** while keeping the browser UI (`src/client.tsx`, `src/ui/*`, 4 CSS layers), all `27` external `/dsh-swarm` RPCs, and all LLM tool schemas `100%` backward-compatible (`142/142` tests across `9` suites on v5).
 
 ### 0.1 Before vs. After Refactoring Comparison
 
 | Dimension | Pre-Phase E (Monolithic Root Files) | Post-Phase E (Modular Microkernel) |
 |---|---|---|
 | **Plugin Entry (`src/index.ts`)** | `~1,300+` lines combining config, RPCs, HTTP/SSE, lifecycle & tool wiring | **`126` lines** pure topological assembly (`SwarmKernel.use(...)` + `boot()` + `dispose()`) |
-| **Root Backend Files** | `14` large flat `.ts` files (incl. `1,670`-line `protocol.ts`) | **`14` thin re-export facades (`7L–16L`)** + **`109` modular backend `.ts` files** (max **`646L`**, `<= 650L` cap) |
+| **Root Backend Files** | `14` large flat `.ts` files (incl. `1,670`-line `protocol.ts`) | **`14` thin re-export facades (`7L–16L`)** + **`112` modular backend `.ts` files** (max **`646L`**, `<= 650L` cap) |
 | **DSH Cordis Hook Wiring** | Scattered direct `ctx.on(...)` / `agent.ctx.on(...)` across modules | **Single gateway `src/kernel/hook-gateway.ts` (`DshHookGateway`)** covering all `15` `DSH_MANAGED_EVENTS` |
 | **API / Auth / Validation** | Separate per-handler auth & schema checks across RPC / tools / commands | **Unified `src/kernel/action-registry.ts` (`ActionRegistry`)** backing all `27` RPCs, tools & commands |
 | **Cross-Module Wiring** | Ad-hoc `attach*()` setter coupling | **`SwarmEventBus`** (`18` typed events, `4` waterfalls) + **`ServiceToken<T>`** DI (`provide`/`require`) |
 | **OS Subprocess Primitives** | `wsl.exe`, `taskkill`, env scrubbing & distro regexes duplicated in callers | **Single exit `src/modules/proc/*`** (zero duplicate definitions outside `proc/`) |
-| **Browser UI (`src/client.tsx`, `src/ui/*`, CSS)** | `11` UI files (`lib/client.js`) | **Unchanged** (`11` UI files, `670,020 B`, `hasZod: false`, `hasNode: false`) |
+| **Browser UI (`src/client.tsx`, `src/ui/*`, CSS)** | `11` UI files (`lib/client.js`) | **Unchanged structure** (`11` UI files, `673,024 B`, `hasZod: false`, `hasNode: false`) |
 
 ### 0.2 Four Microkernel Core Primitives (`src/kernel/`)
 
@@ -44,9 +44,9 @@ Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` 
 | **L0** | `store-board` | `[]` | `swarm.store`, `swarm.board` | Durable JSONL store, dual projections (`dshSwarm` / `dshSwarmSummary`), public board runtime, stop-gate & 2-tier watchdog |
 | **L0** | `router` | `[]` | `swarm.router` | `SwarmRouter`, 3-state circuit breaker, passive `llm/stream` probe, routing presets, tariff ledger & read-only CC Switch SQLite import |
 | **L1** | `workspace` | `['proc']` | `swarm.workspace` | Git worktree lifecycle, WSL2 ext4 mirror protocol, 3-way merge, `previewLand`, atomic rollback & `ownedPaths` write-scope guard |
-| **L1** | `runners` | `['proc']` | `swarm.cliRunner`, `swarm.runnerRegistry` | Unified `WorkerRunner` registry for heterogeneous external CLI & ACP workers (`claude`, `codex`, `wsl:*`) |
+| **L1** | `runners` | `['proc']` | `swarm.cliRunner`, `swarm.runnerRegistry` | Unified `WorkerRunner` registry for heterogeneous external CLI/ACP workers (`claude`, `codex`, `wsl:*`) plus zero-secret stdio-tunneled `wsl-llm-bridge.ts` (`wsl-llm-wire.ts`) for `wsl:dsh` |
 | **L1** | `telemetry-sse` | `['proc', 'store-board', 'router']` | `swarm.telemetry` | In-memory `LiveTelemetryHub`, `clearSessionGates` on scope disposal, watchdog evaluator & coalesced SSE stream |
-| **L2** | `shadow-verify` | `['proc', 'workspace']` | `swarm.shadowVerify` | Verified shadow integration worktree queue (`pwsh7` / `wsl-bash` / `posix-sh`) |
+| **L2** | `shadow-verify` | `['proc', 'workspace']` | `swarm.shadowVerify` | Verified shadow integration worktree queue (`pwsh7` / `wsl-bash` / `posix-sh`) incl. atomic multi-tree `verifyAndLandBatch` (`batch.ts`) |
 | **L2** | `human-loop` | `['store-board', 'telemetry-sse']` | `swarm.humanLoop` | Worker `approval/request` countdown guard hooks & bidirectional Choice Card question bridge |
 | **L3** | `orchestrator` | `['proc', 'workspace', 'shadow-verify', 'prompt', 'store-board', 'router', 'runners', 'telemetry-sse', 'human-loop']` | `swarm.orchestrator` | Worker lifecycle, independent `:tombstone` & worker scope cleanup, 3-tier routing, failover, backpressure & cross-Agent relay |
 | **L4** | `api-adapters` | *All 10 L0–L3 modules* | `swarm.apiAdapters.workerHooks` | Unified `27`-RPC `ActionRegistry` actions, slash commands, HTTP/SSE/artifact adapter, lifecycle hooks & config reader |
@@ -59,6 +59,15 @@ Phase E refactored `packages/dsh-swarm/src/` from flat monolithic backend `.ts` 
 2. **`SwarmKernel` Topological Boot & Pluggability:** Verifies dependency-ordered `setup()`, custom module registration via `createServiceToken`, reverse-order `dispose()`, and deterministic rejection of circular dependencies.
 3. **`DshHookGateway` Phase Ordering & Scope Cleanup:** Verifies deterministic `guard -> policy -> bridge -> telemetry` dispatch order and zero remaining listeners after `disposeScope()`.
 4. **`ActionRegistry` Uniform Governance:** Verifies owner auth rejection (`FORBIDDEN`), Zod validation (`BAD_REQUEST`), typed error mapping (`CONFLICT`), and typed success envelope through `invokeRpc()`.
+
+### 0.5 Default-WSL2 A1-Plus Capabilities (v5 Hardening)
+
+Live `muyusvip / deepseek-v4.1-flash` testing (`v1`–`v5`, [`docs/env-verification-report.md`](env-verification-report.md) §6.5) drove four production upgrades built cleanly on top of the microkernel:
+
+- **Default-WSL2 Auto-Routing (`defaultAgentEnv: 'auto'`):** Built-in `dsh` workers route automatically to native WSL2 ext4 (`wsl:dsh`) when available — even with `externalAgentsEnabled: false` — falling back to Windows host (`pwsh 7.4.22`) with an explicit `fallbackReason` if WSL2 is unavailable, or honoring explicit `host:dsh` when host execution is requested.
+- **Zero-Secret Stdio-Tunneled `wsl-llm-bridge` (`src/modules/runners/wsl-llm-bridge.ts` + `wsl-llm-wire.ts`):** Proxies WSL2 `wsl:dsh` model calls back to the Windows host over a multiplexed stdio loopback tunnel (`18 MiB` frame cap). Zero real API keys enter WSL2; ephemeral runtime temp files live under `$CLEAN_ROOT/runtime/tmp` (`0600`) and self-clean on exit.
+- **Atomic Batch Shadow Verification (`src/modules/shadow-verify/batch.ts` + `swarm({ action: 'land', name: 'all' })`):** Combines all unlanded worker worktrees in one shared shadow integration tree, runs `verifyCommand` exactly once (`wsl-bash` when any WSL member is present), aborts with zero `rootCwd` writes on conflict or failure, and lands each member with its own rollback bundle (reverse `rollbackLand` on partial commit error) — breaking cross-module single-tree verification deadlocks.
+- **Decoupled Single-Flight `waitForInitialWslProbe` (`src/adapter/env-probes.ts`):** Tracks WSL probing independently of slower `probeAvailableAgents` / `probePwshEnvironment` calls with retry-safe `.finally` cleanup (`12,000 ms` ceiling), cutting real cold-start probe latency from `6,423 ms` to **`130 ms` (`49x`)** and eliminating cold-start fallback races.
 
 ---
 

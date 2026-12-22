@@ -250,6 +250,7 @@ export interface CommandAdapterDeps {
   readonly store: SwarmStore
   readonly router: SwarmRouter
   readonly startNewHandoff: (rootAgent: Agent, objective: string, mode: HandoffMode, options?: { readonly preset?: string; readonly agent?: string }) => { handoffId: string; kickoffPrompt: string }
+  readonly prepareWslProbe?: (rootAgent: Agent) => Promise<void>
   readonly pauseHandoff: (rootAgent: Agent, reason?: string) => Promise<SwarmStateView | null>
   readonly resumeHandoff: (rootAgent: Agent, note?: string) => Promise<SwarmStateView | null>
   readonly cancelHandoff: (rootAgent: Agent, reason?: string) => Promise<SwarmStateView | null>
@@ -325,6 +326,7 @@ export function registerSwarmCommands(ctx: Context, deps: CommandAdapterDeps): (
           if (parsed.preset) {
             await deps.router.applyRoutingPreset(parsed.preset, undefined, false)
           }
+          await deps.prepareWslProbe?.(agent)
           const { handoffId, kickoffPrompt } = deps.startNewHandoff(agent, parsed.argument, parsed.mode, {
             preset: parsed.preset,
             agent: parsed.agent,

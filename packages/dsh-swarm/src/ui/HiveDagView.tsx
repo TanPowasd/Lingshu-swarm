@@ -2769,11 +2769,12 @@ function HiveTopologyPanel({
               const stepVal = memberTelemetry && memberTelemetry.step > 0 ? memberTelemetry.step : 0
               const showStepPill = !isReplaying && member.state !== 'killed' && (memberShadowActive || (stepVal > 0 && (hasLiveActivity || member.state === 'working')))
               const stepPillLabel = memberShadowActive ? '验证中' : `${stepVal}步`
-              const stepPillW = stepPillLabel.length >= 3 ? 38 : 30
+              const stepPillW = stepPillLabel === '验证中' ? 38 : stepPillLabel.length >= 4 ? 38 : stepPillLabel.length >= 3 ? 32 : 28
               const runtimeChip = formatRuntimeChip(member.agentRuntime, member.agentEnv)
               const showHexRuntimeChip = !previewOnly && !showStepPill && runtimeChip !== null
               const hexRuntimeLabel = runtimeChip ? runtimeChip.label.replace(/\s*·\s*/g, '·') : ''
               const hexRuntimeW = hexRuntimeLabel ? estimateChipWidth(hexRuntimeLabel) : 0
+              const hasBottomPill = showStepPill || showHexRuntimeChip
               const rColor = roleColorVar(member.role)
               const prog = computeMemberProgress(member, state.plan, isCenter)
               const beeState = memberToBeeState(member, isReplaying, hasLiveActivity, isMemberWaiting)
@@ -2876,7 +2877,7 @@ function HiveTopologyPanel({
                   {/* Pixel Bee Sprite (pure SSR-safe SVG layers) */}
                   <g
                     className={beeCls}
-                    transform={`translate(${(-beeW / 2).toFixed(1)}, ${(-beeH / 2 - (isCenter ? 10 : showHexRuntimeChip ? 10.5 : 9)).toFixed(1)}) scale(${beeScale})`}
+                    transform={`translate(${(-beeW / 2).toFixed(1)}, ${(-beeH / 2 - (isCenter ? 10 : hasBottomPill ? 12.5 : 9)).toFixed(1)}) scale(${beeScale})`}
                     pointerEvents="none"
                   >
                     <BeeGlyphPaths
@@ -2886,10 +2887,10 @@ function HiveTopologyPanel({
                     />
                   </g>
 
-                  <text className={`sw-hive-label ${isLongLabel ? 'sw-hive-label-sm' : ''}`.trim()} x="0" y={showHexRuntimeChip ? 14 : 16}>
+                  <text className={`sw-hive-label ${isLongLabel ? 'sw-hive-label-sm' : ''}`.trim()} x="0" y={hasBottomPill ? 11.5 : 16}>
                     {displayName}
                   </text>
-                  <text className={`sw-hive-sub ${isMemberWaiting ? 'sw-hive-sub-warn' : ''}`.trim()} x="0" y={showHexRuntimeChip ? 24.5 : 27}>
+                  <text className={`sw-hive-sub ${isMemberWaiting ? 'sw-hive-sub-warn' : ''}`.trim()} x="0" y={hasBottomPill ? 22 : 27}>
                     {subText}
                   </text>
 
@@ -2925,7 +2926,7 @@ function HiveTopologyPanel({
                   {showHexRuntimeChip && runtimeChip && (
                     <g
                       className={`sw-hive-runtime-chip ${runtimeChip.isWsl ? 'sw-hive-runtime-chip-wsl' : ''}`.trim()}
-                      transform={`translate(${(-hexRuntimeW / 2).toFixed(1)}, ${(radius * 0.866 - 14).toFixed(1)})`}
+                      transform={`translate(${(-hexRuntimeW / 2).toFixed(1)}, ${(radius * 0.866 - 15.5).toFixed(1)})`}
                       pointerEvents="none"
                     >
                       <title>{runtimeChip.label}</title>
@@ -2944,28 +2945,22 @@ function HiveTopologyPanel({
                     </g>
                   )}
 
-                  {/* Compact live step / shadow-verify pill perched cleanly on bottom flat edge */}
+                  {/* Compact live step / shadow-verify pill inside bottom flat edge */}
                   {showStepPill && (
                     <g
-                      className="sw-hive-step-pill"
-                      transform={`translate(${-stepPillW / 2}, ${(radius * 0.866 - 7).toFixed(1)})`}
+                      className={`sw-hive-step-pill ${memberShadowActive ? 'sw-hive-step-pill-verify' : ''}`.trim()}
+                      transform={`translate(${(-stepPillW / 2).toFixed(1)}, ${(radius * 0.866 - 15.5).toFixed(1)})`}
                       pointerEvents="none"
                     >
                       <rect
                         width={stepPillW}
-                        height="13.5"
-                        rx="6.75"
-                        fill={memberShadowActive ? 'var(--sw-verify-soft)' : 'var(--sw-telemetry-soft)'}
-                        stroke={memberShadowActive ? 'var(--sw-verify)' : 'var(--sw-telemetry)'}
-                        strokeWidth="1"
+                        height="11.5"
+                        rx="5.75"
                       />
                       <text
                         x={stepPillW / 2}
-                        y="9.7"
+                        y="8.3"
                         textAnchor="middle"
-                        fontSize="8.2"
-                        fontWeight="600"
-                        fill={memberShadowActive ? 'var(--sw-verify)' : 'var(--sw-telemetry)'}
                       >
                         {stepPillLabel}
                       </text>

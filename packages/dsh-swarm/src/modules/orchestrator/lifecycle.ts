@@ -118,7 +118,7 @@ export async function spawnWorkerImpl(
       if (oc.getCliRunner() === undefined) {
         throw new Error(`dsh-swarm: external agent "${runtimeSpec.id}" requires ExternalCliWorkerRunner`)
       }
-      if (oc.getConfig().externalAgentsEnabled === false) {
+      if (runtimeSpec.kind !== 'dsh' && oc.getConfig().externalAgentsEnabled === false) {
         throw new Error('dsh-swarm: external agents are disabled by configuration (externalAgentsEnabled: false)')
       }
       const extSessionId = brandString<SessionId>(`swarm-ext-${options.handoffId.slice(0, 8)}-${name}-${randomUUID().slice(0, 8)}`)

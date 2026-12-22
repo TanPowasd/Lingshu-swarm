@@ -128,7 +128,7 @@ bash scripts/dev-web-wsl.sh --skip-build --no-open
    - Windows sandbox: `$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
    - WSL2 sandbox: `bash scripts/dsh-wsl.sh web --dump-config`
 2. If installed from a cloned repo, verify prebuilt bundles exist: `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}`.
-3. *(Optional, only after `npm install --legacy-peer-deps` in `packages/dsh-swarm` on native OS filesystem)* Run `npx vitest run test/unit.test.ts` (expect `41/41` passed, including the 4 Phase E microkernel gates).
+3. *(Optional, only after `npm install --legacy-peer-deps` in `packages/dsh-swarm` on native OS filesystem)* Run `npx vitest run test/unit.test.ts` (expect `49/49` passed, including the 4 Phase E microkernel gates and v5 WSL2/batch-land tests).
 4. Confirm zero lingering background `dsh`/`node`/`pwsh` server processes remain from verification (use `--no-open` and stop any smoke server cleanly after probing).
 
 #### Step 5: Hard Pitfalls for AI Agents
@@ -216,7 +216,7 @@ Open any session in the browser and type `/handoff <your objective>` (or click t
 
 ### 3. WSL2 (`Ubuntu-24.04`) Isolated Runtime (Verified)
 
-The isolated WSL2 runtime (`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`) is **verified live** with Node.js `v24.24.0`, `pnpm@12.30.1`, and `@deepseek-ai/dsh@0.3.0-rc.4` (Phase E microkernel `9/9` Vitest suites, `133/133` tests PASS on native ext4 in `8.59s` and Windows in `40.49s`; see [`env/wsl/README.md`](env/wsl/README.md), [`docs/env-verification-report.md`](docs/env-verification-report.md), and [`docs/dsh-swarm-architecture.md`](docs/dsh-swarm-architecture.md) §0):
+The isolated WSL2 runtime (`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`) is **verified live** with Node.js `v24.24.0`, `pnpm@12.30.1`, and `@deepseek-ai/dsh@0.3.0-rc.4` (v5 default-WSL2 `9/9` Vitest suites, `142/142` tests PASS on native ext4 in `30.18s`; `defaultAgentEnv: 'auto'` routes built-in `dsh` workers to `wsl:dsh` over the zero-secret stdio-tunneled `wsl-llm-bridge`, with atomic `swarm({ action: 'land', name: 'all' })` batch shadow verification; see [`env/wsl/README.md`](env/wsl/README.md), [`docs/env-verification-report.md`](docs/env-verification-report.md) §6.5, and [`docs/dsh-swarm-architecture.md`](docs/dsh-swarm-architecture.md) §0):
 
 ```powershell
 # 1. Verify WSL2 readiness and bootstrap native ext4 runtime (Node v24.24.0 + dsh 0.3.0-rc.4)
@@ -258,6 +258,21 @@ bash scripts/install-dsh-swarm-wsl.sh --target global --profile web
 # Uninstall anytime
 dsh plugin --profile web remove dsh-swarm
 ```
+
+---
+
+## Live A/B Benchmark (`muyusvip / deepseek-v4.1-flash`, v5)
+
+Honest head-to-head results on hidden-test blind grading (`defaultAgentEnv: 'auto'`, `externalAgentsEnabled: false`, `540s` cap; `DeepSeek V4 Flash` valley/peak tariffs per 1M: `$0.15/$0.003/$0.60`–`$0.30/$0.006/$1.20` = `¥1/¥0.02/¥4`–`¥2/¥0.04/¥8`; full ledger & 6 fixed `v1–v5` bugs in [`docs/env-verification-report.md`](docs/env-verification-report.md) §6.5):
+
+| Run | Arm / Env | Hidden Grade | Wall | Total Tokens (KV Hit) | Peak Ctx | Valley / Peak USD |
+|---|---|---:|---:|---:|---:|---:|
+| `bench1-a` | Single `dsh` (`host`) | `32/32` (100%) | `70.81s` | `104,335` (`88.89%`) | `22,855` | `$0.00976` / `$0.01951` |
+| `bench1-b-v5` | Swarm (`4/4 wsl:dsh` + `land all`) | `32/32` (100%) | `540.03s` | `1,367,455` (`86.81%`) | `46,322` | `$0.06808` / `$0.13616` |
+| `bench2-a` | Single `dsh` (`host`) | `23/24` (95.8%) | `156.19s` | `385,689` (`96.12%`) | `34,830` | `$0.01645` / `$0.03290` |
+| `bench2-b-v5` | Swarm (`3/3 wsl:dsh`, `540s` cap) | `10/24` (2/4 done) | `540.15s` | `1,009,212` (`90.19%`) | `49,147` | `$0.05025` / `$0.10049` |
+
+> **When to use Swarm vs. Single Agent:** For small tasks a single fast model finishes in 1–3 minutes (`104–386k tok`), Single Agent is faster and ~6–13× cheaper. Use **`/handoff` Swarm** when you need multi-module worktree isolation, atomic cross-module shadow verification + rollback (`swarm({ action: 'land', name: 'all' })`), long-context anti-pollution, crash recovery, or heterogeneous external CLI agents (`claude`, `codex`, `wsl:*`). In `bench1-b-v5`, `4/4` workers auto-routed via zero-secret `wsl-llm-bridge` and landed `+746 -16` in one `2s` `wsl-bash` batch shadow verify (**-43.6% tokens** vs v1); `bench2-b-v5` was cut off by slow `71 tok/s` provider throughput on `path-pager`.
 
 ---
 

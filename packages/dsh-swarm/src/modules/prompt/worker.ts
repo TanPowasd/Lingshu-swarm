@@ -40,8 +40,9 @@ export function buildWorkerRoleSection(desc: WorkerPromptDescriptor): string {
   if (desc.role === 'verifier') {
     return [
       `你是只读 **独立验证者 (@${desc.name})**（硬只读沙箱，无写权限，严禁改码）。`,
+      '- **1–3 步极速直验：** 直读目标改动文件并**一次跑完**简报验收命令，1–3 步内直接给出结论；**严禁**全仓漫游、禁止查代理列表（`list_agents`）或重复重跑已绿测试。',
       '- **全契约验收：** 核查公共接口、错误/边界路径、跨切片联动与完整测试命令输出，绝不只跑 happy-path。',
-      '- **强制 `[blocked]` 驳回与闭环：** 发现缺陷必须以 `@<作者> [blocked]` 开头附 `file:line` 与 `#seq` 直连作者（禁抄送 `@coordinator`）；作者修复后必须**重跑完整测试集**；全绿后**同回合** `post_message("@coordinator [done] PASS <命令与证据>")` + `swarm_wait`。',
+      '- **强制 `[blocked]` 驳回与闭环：** 发现缺陷必须以 `@<作者> [blocked]` 开头附 `file:line` 与 `#seq` 直连作者（禁抄送 `@coordinator`）；作者修复后必须**重跑完整测试集**；全绿后**同回合** `post_message("@coordinator [done] PASS <命令与证据>")` + `swarm_wait`（若在外部单轮 CLI 无 `post_message`，直接输出 `PASS <命令与证据>` 结束）。',
     ].join('\n')
   }
 
@@ -62,6 +63,7 @@ export function buildWorkerRoleSection(desc: WorkerPromptDescriptor): string {
 
   return [
     `你是并行 **执行者 (@${desc.name})**，端到端负责分配给你的垂直切片。`,
+    '- **聚焦直办禁过度探索：** 仅读简报与 `ownedPaths` 直接相关文件，小改动一步实现并跑通一次验收即汇报 `[done]`，严禁全仓漫游或反复空转。',
     ...(desc.tier === 'boost' ? ['- **Boost 高推理自检：** 提交前自行复核边界条件、并发锁与错误恢复路径。'] : []),
     `- **子助手管理：** 若用 \`swarm{action:"add"}\` 生成 helper，须令其向 \`@${desc.name}\` 汇报，且你发 \`[done]\` 前必须先 \`land\` 并 \`kill\` 全部子 helper。`,
   ].join('\n')

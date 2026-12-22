@@ -9,19 +9,19 @@
 
 ## 0. 已落地的 Phase E 模块化微内核架构（生产目录布局）
 
-Phase E 将 `packages/dsh-swarm/src/` 从平铺的巨型后端 `.ts` 文件重构为零循环依赖的**模块化微内核**，同时保持浏览器 UI（`src/client.tsx`、`src/ui/*`、4 层 CSS）、全部 `27` 个对外 `/dsh-swarm` RPC 及 LLM 工具 Schema `100%` 向后兼容（Windows 与 WSL2 ext4 双端 `9/9` 套件、`133/133` 用例全绿）。
+Phase E 将 `packages/dsh-swarm/src/` 从平铺的巨型后端 `.ts` 文件重构为零循环依赖的**模块化微内核**，同时保持浏览器 UI（`src/client.tsx`、`src/ui/*`、4 层 CSS）、全部 `27` 个对外 `/dsh-swarm` RPC 及 LLM 工具 Schema `100%` 向后兼容（v5 双端 `9/9` 套件、`142/142` 用例全绿）。
 
 ### 0.1 重构前后结构对比
 
 | 维度 | 重构前（平铺根级巨无霸文件） | 重构后（模块化微内核） |
 |---|---|---|
 | **插件入口（`src/index.ts`）** | `~1,300+` 行混杂配置、RPC、HTTP/SSE、生命周期与工具挂载 | **`126` 行**纯拓扑装配（`SwarmKernel.use(...)` + `boot()` + `dispose()`） |
-| **根级后端文件** | `14` 个大型平铺 `.ts`（含 `1,670` 行 `protocol.ts`） | **`14` 个薄兼容门面（`7L–16L`）** + **`109` 个模块化后端 `.ts`**（最大 **`646L`**，`<= 650L`） |
+| **根级后端文件** | `14` 个大型平铺 `.ts`（含 `1,670` 行 `protocol.ts`） | **`14` 个薄兼容门面（`7L–16L`）** + **`112` 个模块化后端 `.ts`**（最大 **`646L`**，`<= 650L`） |
 | **DSH Cordis Hook 接入** | 各模块散落直接调用 `ctx.on(...)` / `agent.ctx.on(...)` | **全仓唯一网关 `src/kernel/hook-gateway.ts`（`DshHookGateway`）** 纳管全部 `15` 个 `DSH_MANAGED_EVENTS` |
 | **API / 鉴权 / 参数校验** | RPC / 工具 / 命令各自实现鉴权与 Schema 校验 | **统一引擎 `src/kernel/action-registry.ts`（`ActionRegistry`）** 统一承载 `27` 个 RPC、工具与命令 |
 | **跨模块协作** | 临时 `attach*()` setter 硬耦合 | **`SwarmEventBus`**（`18` 个强类型事件、`4` 个瀑布流）+ **`ServiceToken<T>`** 依赖注入（`provide`/`require`） |
 | **OS 子进程原语** | `wsl.exe`、`taskkill`、环境脱敏与发行版正则散落重复 | **全仓唯一出口 `src/modules/proc/*`**（外部零重复定义） |
-| **浏览器 UI（`src/client.tsx`、`src/ui/*`、CSS）** | `11` 个 UI 文件（`lib/client.js`） | **原封未动**（`11` 个 UI 文件，`670,020 B`，`hasZod: false`，`hasNode: false`） |
+| **浏览器 UI（`src/client.tsx`、`src/ui/*`、CSS）** | `11` 个 UI 文件（`lib/client.js`） | **结构未变**（`11` 个 UI 文件，`673,024 B`，`hasZod: false`，`hasNode: false`） |
 
 ### 0.2 四大微内核核心原语（`src/kernel/`）
 
@@ -43,9 +43,9 @@ Phase E 将 `packages/dsh-swarm/src/` 从平铺的巨型后端 `.ts` 文件重�
 | **L0** | `store-board` | `[]` | `swarm.store`、`swarm.board` | 耐久 JSONL 存储、双投影（`dshSwarm` / `dshSwarmSummary`）、公共板运行时、停止门控与两级看门狗 |
 | **L0** | `router` | `[]` | `swarm.router` | `SwarmRouter`、三态熔断器、被动 `llm/stream` 探针、路由预设、单价账本与只读 CC Switch SQLite 导入 |
 | **L1** | `workspace` | `['proc']` | `swarm.workspace` | Git 工作树生命周期、WSL2 ext4 镜像协议、三路合并、`previewLand`、原子回滚与 `ownedPaths` 写范围守卫 |
-| **L1** | `runners` | `['proc']` | `swarm.cliRunner`、`swarm.runnerRegistry` | 面向异构外部 CLI 与 ACP 执行器（`claude`、`codex`、`wsl:*`）的统一 `WorkerRunner` 注册表 |
+| **L1** | `runners` | `['proc']` | `swarm.cliRunner`、`swarm.runnerRegistry` | 面向异构外部 CLI/ACP 执行器（`claude`、`codex`、`wsl:*`）的统一 `WorkerRunner` 注册表及 `wsl:dsh` 零密钥 stdio 回环 `wsl-llm-bridge.ts`（`wsl-llm-wire.ts`） |
 | **L1** | `telemetry-sse` | `['proc', 'store-board', 'router']` | `swarm.telemetry` | 内存态 `LiveTelemetryHub`、作用域释放时 `clearSessionGates`、看门狗评估与合并 SSE 推送流 |
-| **L2** | `shadow-verify` | `['proc', 'workspace']` | `swarm.shadowVerify` | 经验证的影子集成工作树队列（`pwsh7` / `wsl-bash` / `posix-sh`） |
+| **L2** | `shadow-verify` | `['proc', 'workspace']` | `swarm.shadowVerify` | 经验证的影子集成工作树队列（`pwsh7` / `wsl-bash` / `posix-sh`）及多树联合原子批合入 `verifyAndLandBatch`（`batch.ts`） |
 | **L2** | `human-loop` | `['store-board', 'telemetry-sse']` | `swarm.humanLoop` | Worker `approval/request` 倒计时守卫钩子与双向选择卡提问桥接 |
 | **L3** | `orchestrator` | `['proc', 'workspace', 'shadow-verify', 'prompt', 'store-board', 'router', 'runners', 'telemetry-sse', 'human-loop']` | `swarm.orchestrator` | Worker 生命周期、独立 `:tombstone` 与工蜂作用域释放、三档路由、故障转移、背压与跨 Agent 接力 |
 | **L4** | `api-adapters` | *全部 10 个 L0–L3 模块* | `swarm.apiAdapters.workerHooks` | 统一 `27`-RPC `ActionRegistry` 动作、斜杠命令、HTTP/SSE/附件适配器、生命周期钩子与配置读取器 |
@@ -58,6 +58,15 @@ Phase E 将 `packages/dsh-swarm/src/` 从平铺的巨型后端 `.ts` 文件重�
 2. **`SwarmKernel` 拓扑启动与可插拔扩展：** 验证按依赖顺序执行 `setup()`、基于 `createServiceToken` 的自定义模块注册、逆序 `dispose()` 以及对循环依赖的确定性拒绝。
 3. **`DshHookGateway` 阶段顺序与作用域清理：** 验证 `guard -> policy -> bridge -> telemetry` 确定性分发顺序及 `disposeScope()` 后监听数归零。
 4. **`ActionRegistry` 统一治理：** 验证 `invokeRpc()` 下的所有者鉴权拒绝（`FORBIDDEN`）、Zod 参数校验（`BAD_REQUEST`）、标准错误映射（`CONFLICT`）与强类型成功封装。
+
+### 0.5 Default-WSL2 A1-Plus 增强能力（v5 真机硬化）
+
+`muyusvip / deepseek-v4.1-flash` 真机实测（`v1`–`v5`，详见 [`docs/env-verification-report.zh.md`](env-verification-report.zh.md) §6.5）驱动了四项建立在微内核之上的生产级升级：
+
+- **默认 WSL2 自动路由（`defaultAgentEnv: 'auto'`）：** WSL2 可用时，内置 `dsh` 工蜂自动路由至原生 ext4（`wsl:dsh`）——即使 `externalAgentsEnabled: false` 亦默认放行；不可用时带显式 `fallbackReason` 回退至 Windows 宿主（`pwsh 7.4.22`）；显式传入 `host:dsh` 则强制走宿主机。
+- **零密钥 Stdio 隧道回环 `wsl-llm-bridge`（`src/modules/runners/wsl-llm-bridge.ts` + `wsl-llm-wire.ts`）：** 通过多路复用 stdio 回环隧道（单帧上限 `18 MiB`）将 WSL2 `wsl:dsh` 的模型请求反向代理至 Windows 宿主执行。零真实 API Key 进入 WSL2；临时运行文件位于 `$CLEAN_ROOT/runtime/tmp`（`0600`）并在退出时自动清理。
+- **联合原子批合入影子验证（`src/modules/shadow-verify/batch.ts` + `swarm({ action: 'land', name: 'all' })`）：** 在同一棵共享影子集成树中合并全部未合入工作树，仅执行一次 `verifyCommand`（任一成员属 WSL2 时选 `wsl-bash`）；冲突或失败时 `rootCwd` 零写入；通过后逐成员落盘并生成独立回滚包（提交异常按逆序 `rollbackLand`），彻底破除跨模块单树验证死锁。
+- **独立单飞 `waitForInitialWslProbe`（`src/adapter/env-probes.ts`）：** 将 WSL 探针与慢速 `probeAvailableAgents` / `probePwshEnvironment` 解耦，带 `.finally` 异常自动重试清理（`12,000 ms` 兜底），实机冷启动探针耗时从 `6,423 ms` 降至 **`130 ms`（`49x` 提速）**，消除冷启动误回退竞态。
 
 ---
 

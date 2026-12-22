@@ -74,7 +74,7 @@ export function buildWslInvocation(
   if (options?.cwd) prefix.push('--cd', options.cwd)
   return {
     executable: WSL_EXECUTABLE,
-    args: [...prefix, '--', ...args],
+    args: [...prefix, '--exec', ...args],
   }
 }
 
@@ -101,10 +101,10 @@ export function runWslBash(
       stdinPayload = hasBinaryInput ? options!.input : undefined
     } else if (hasBinaryInput) {
       const b64 = Buffer.from(script, 'utf8').toString('base64')
-      cmdArgs = ['-d', safe, '--', 'bash', '-c', `source <(printf %s ${b64} | base64 -d)`, 'dsh-wsl-bridge', ...args]
+      cmdArgs = ['-d', safe, '--exec', 'bash', '-c', `source <(printf %s ${b64} | base64 -d)`, 'dsh-wsl-bridge', ...args]
       stdinPayload = options!.input
     } else {
-      cmdArgs = ['-d', safe, '--', 'bash', '-s', '--', ...args]
+      cmdArgs = ['-d', safe, '--exec', 'bash', '-s', '--', ...args]
       stdinPayload = Buffer.from(script, 'utf8')
     }
 

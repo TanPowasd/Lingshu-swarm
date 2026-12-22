@@ -290,15 +290,16 @@ export async function execDualEngineCommand(
         prunedOutput: msg, tailLines: [msg], durationMs: Date.now() - startedAt, error: msg,
       }
     }
+    const wslNodePathBootstrap = 'clean="${LINGSHU_WSL_CLEAN_ROOT:-$HOME/.lingshu-swarm-clean}"; [ -d "$clean/node/bin" ] && export PATH="$clean/node/bin:$PATH"'
     if (process.platform === 'linux') {
       file = 'bash'
-      args = ['-lc', options.command]
+      args = ['-lc', `${wslNodePathBootstrap}\n${options.command}`]
       detached = true
     } else {
       const inv = buildWslInvocation(distro, ['bash', '-l', '-s'], { cwd: windowsPathToWslPath(options.cwd) })
       file = inv.executable
       args = inv.args
-      wslStdinScript = `${options.command}\n`
+      wslStdinScript = `${wslNodePathBootstrap}\n${options.command}\n`
       spawnCwd = undefined
     }
   } else {

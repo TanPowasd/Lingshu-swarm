@@ -317,12 +317,20 @@ export function dispatchExternalWorker(
   if (member.state !== 'working') oc.store.patchMember(rootAgent.session, handoffId, member.name, { state: 'working' })
   const cfg = oc.getConfig()
   const isWsl = member.agentEnv === 'wsl'
+  let bridgeRoute: ModelRoute | undefined
+  if (member.model !== undefined && oc.isProviderRegistered(member.model.provider)) {
+    bridgeRoute = member.model
+  } else {
+    try { bridgeRoute = oc.getRootBaselineRoute(rootAgent) } catch { bridgeRoute = undefined }
+  }
+  const hostLlm = oc.ctx.get('llm')
   void runner.runTurn({
     rootSessionId: rootAgent.id, memberName: member.name, role: member.role as WorkerRole,
     runtimeSpec: member.agentRuntime ?? 'claude', workspacePath: member.workspacePath,
     ...(isWsl ? { wslWorkspacePath: member.workspacePath } : {}),
     wslDistro: cfg.wslDistro, prompt: text, resumeId: member.externalSessionId,
     telemetry: oc.getTelemetry(), providerPricing: cfg.providerPricing,
+    ...(hostLlm !== undefined && bridgeRoute !== undefined ? { llm: hostLlm, route: bridgeRoute } : {}),
     onUsage: (ev) => {
       oc.getRouter()?.recordLedgerUsage({
         routeKey: routeKeyOf(ev.provider, ev.model), provider: ev.provider, model: ev.model,
