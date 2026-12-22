@@ -13,6 +13,133 @@
 
 ---
 
+## 用 AI 代理安装（Install with an AI Agent）
+
+如果你平时使用 **Claude Code、Cursor、Codex、Antigravity 或 DSH**，直接把下面这句话发给你的 AI 助手即可开装：
+
+> **给用户的一句话复制提示词：**
+> “请阅读 `https://github.com/TanPowasd/Lingshu-swarm` 仓库 `README.zh.md` 的「用 AI 代理安装」专节，先检查我的系统、Node 与 `dsh` 版本，再询问我是安装到现有 `~/.dsh` 还是零污染隔离沙盒；得到我确认后再执行安装、完成安装后自检清单，并确认没有残留后台进程。”
+
+### 给 AI 代理的确定性安装 SOP（`For AI Agents`）
+
+#### Step 1：环境预检（只读）
+
+先执行只读检查（`packages/dsh-swarm/package.json` 要求 `engines.node`：`^24.22.3 || >=26.13.1`，`engines.dsh`：`>=0.3.0-rc.0 <0.4.0`）：
+
+```powershell
+# Windows（兼容 PowerShell 5.1+ — 使用 `;`，禁用 `&&`）
+node -v; git --version; Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; if (Get-Command dsh -ErrorAction SilentlyContinue) { dsh --version }; Test-Path "$env:USERPROFILE\.dsh"
+```
+
+```bash
+# WSL2 / Linux / macOS
+node -v; git --version; command -v dsh && dsh --version || echo "dsh: not found"; test -d "$HOME/.dsh" && echo "~/.dsh: exists" || echo "~/.dsh: absent"
+```
+
+#### Step 2：先询问再改动 `~/.dsh`（强制安全红线）
+
+写入任何 profile 前，必须先停下来让用户选择：
+- **路径 A（安装到现有宿主 `dsh`）：** 修改用户真实的 `~/.dsh/profiles/<profile>`（`web` / `headless` / `desktop`；若为 `desktop`，先提醒用户完全退出 DeepSeek Harness Desktop）。
+- **路径 B（零污染隔离沙盒 — 最安全默认）：** 所有文件限定在 `env/win/`（Windows + 便携 PowerShell `7.4.22`）或 `~/.lingshu-swarm-clean/`（WSL2 原生 ext4）内，绝不读取或修改真实 `~/.dsh` 与 `~/.agents`。
+
+#### Step 3：三条已验证的可复制命令路径
+
+##### 路径 A1 — 从 GitHub Release `.tgz` 直接安装（无需克隆仓库）
+
+从 [GitHub Releases（`latest`）](https://github.com/TanPowasd/Lingshu-swarm/releases/latest) 下载 `dsh-swarm-0.1.0.tgz`，并**实时核对 GitHub 官方发布的 SHA-256 `digest`**（切勿将压缩包自身 SHA-256 硬编码进包内文档，避免自引用死循环）：
+
+```bash
+# WSL2 / Linux（使用 gh CLI 实时拉取并核对官方 digest）
+TAG="$(gh release view --repo TanPowasd/Lingshu-swarm --json tagName -q .tagName)"
+ASSET="$(gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets -q '.assets[] | select(.name | endswith(".tgz")) | .name' | head -n1)"
+EXPECTED_DIGEST="$(gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets -q ".assets[] | select(.name==\"$ASSET\") | .digest")"
+gh release download "$TAG" --repo TanPowasd/Lingshu-swarm --pattern "$ASSET" --dir /tmp/dsh-swarm-dl
+ACTUAL_SHA256="$(sha256sum "/tmp/dsh-swarm-dl/$ASSET" | awk '{print $1}')"
+echo "Expected: $EXPECTED_DIGEST | Actual: sha256:$ACTUAL_SHA256"
+# 仅在 sha256:<ACTUAL_SHA256> 与 EXPECTED_DIGEST 完全一致时继续：
+dsh plugin --profile web add "/tmp/dsh-swarm-dl/$ASSET"
+rm -rf /tmp/dsh-swarm-dl
+```
+
+```powershell
+# Windows PowerShell 5.1+（使用 ConvertFrom-Json 规避 PS 5.1 双引号剥离）
+$dl = Join-Path $env:TEMP 'dsh-swarm-dl'; New-Item -ItemType Directory -Force $dl | Out-Null
+$rel = gh release view --repo TanPowasd/Lingshu-swarm --json tagName,assets | ConvertFrom-Json
+$asset = $rel.assets | Where-Object { $_.name.EndsWith('.tgz') } | Select-Object -First 1
+gh release download $rel.tagName --repo TanPowasd/Lingshu-swarm --pattern $asset.name --dir $dl
+$actual = (Get-FileHash -Algorithm SHA256 (Join-Path $dl $asset.name)).Hash.ToLowerInvariant()
+Write-Host "Expected: $($asset.digest) | Actual: sha256:$actual"
+# 仅在 "sha256:$actual" -eq $asset.digest 时继续：
+dsh plugin --profile web add (Join-Path $dl $asset.name)
+Remove-Item -Recurse -Force $dl
+```
+
+##### 路径 A2 — 克隆仓库后装入现有宿主 `dsh`（复用预构建 `lib/` 秒装）
+
+仓库已预构建 `packages/dsh-swarm/lib/{index,protocol,client}.js`，传入 `-SkipBuild` / `--skip-build` 无需运行 `npm install` 即可秒装：
+
+```powershell
+# Windows（全局 opt-in；省略 -Yes 会提示输入 yes，仅在用户明确批准后再传 -Yes）
+git clone https://github.com/TanPowasd/Lingshu-swarm.git
+Set-Location Lingshu-swarm
+.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild -DryRun
+.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild
+# 等价直装命令（自动链接 packages/dsh-swarm 并挂载 cordis.patch.yml）：
+# dsh plugin --profile web add .\packages\dsh-swarm
+```
+
+```bash
+# WSL2 / Linux（务必克隆到原生 ext4 如 ~/Lingshu-swarm，严禁放在 /mnt/c 或 /mnt/f！）
+git clone https://github.com/TanPowasd/Lingshu-swarm.git ~/Lingshu-swarm
+cd ~/Lingshu-swarm
+bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build --dry-run
+bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build
+# 非交互终端仅在用户明确批准后附加 --yes
+# 等价直装命令（自动链接 packages/dsh-swarm 并挂载 cordis.patch.yml）：
+# dsh plugin --profile web add ./packages/dsh-swarm
+```
+
+> `packages/dsh-swarm/cordis.patch.yml`（`- insert: [{ id: dsh-swarm, name: dsh-swarm, config: {} }]`）由 `dsh plugin add` 通过 `dsh.bundle.patch` 自动挂载。如需覆盖配置，请写入 `$DSH_HOME/profiles/<profile>/cordis.patch.yml`（同 `id` 整对象替换）。
+
+##### 路径 B — 零污染隔离沙盒一键启动（Windows 便携 `pwsh 7` 或 WSL2 原生 ext4）
+
+```powershell
+# Windows 隔离沙盒（注：全新克隆不包含 gitignore 的 env\win\node\ 与 env\win\node_modules\；
+# 若缺失，请先在 env\win\ 就位 Node v24.24.0 并执行 npm ci）
+.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent
+.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7
+.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen
+```
+
+```bash
+# WSL2 原生 ext4 隔离沙盒（setup-wsl.sh 自动下载经 SHA-256 校验的 Node v24.24.0 + pnpm + dsh 0.3.0-rc.4）
+# 也可在 Windows PowerShell 执行：.\scripts\dsh-wsl.ps1 -CheckOnly ; .\scripts\dsh-wsl.ps1 -Setup
+git clone https://github.com/TanPowasd/Lingshu-swarm.git ~/Lingshu-swarm
+cd ~/Lingshu-swarm
+bash env/wsl/setup-wsl.sh
+bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build
+bash scripts/dev-web-wsl.sh --skip-build --no-open
+```
+
+#### Step 4：AI 安装后强制自检清单
+
+1. 检查合成配置树命中 `id: dsh-swarm`（Windows `-RequirePwsh7` 模式下同时确认 `pwsh-sandbox` 指向 `env\win\pwsh\pwsh.exe`）：
+   - 宿主 `dsh`：`dsh web --dump-config`（确认含 `id: dsh-swarm`）
+   - Windows 沙盒：`$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
+   - WSL2 沙盒：`bash scripts/dsh-wsl.sh web --dump-config`
+2. 若从克隆仓库安装，确认 `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}` 三件套齐全。
+3. *（可选，仅在对应 OS 原生盘已执行 `npm install --legacy-peer-deps` 后）* 在 `packages/dsh-swarm` 运行 `npx vitest run test/unit.test.ts`（预期 `41/41` 全绿，含 4 项 Phase E 微内核永久架构门禁）。
+4. 确认探测完成后无残留后台 `dsh`/`node`/`pwsh` 进程（探测时加 `--no-open`，结束后干净退出）。
+
+#### Step 5：AI 避坑铁律
+
+- **未经许可绝不改动 `~/.dsh` 或 `~/.agents`。** 优先使用 `-DryRun` / `--dry-run` 与路径 B 隔离沙盒。
+- **Windows PowerShell 5.1 陷阱：** 禁止使用 `&&` 或 `||`（改用 `;` 并检查 `$LASTEXITCODE`）；优先使用便携 `pwsh 7`（`env\win\pwsh\pwsh.exe`）或仓库内置 `.ps1` 包装器以规避编码乱码与引号剥离。
+- **WSL2 `/mnt/<drive>` 禁区：** 严禁在 `/mnt/c` 或 `/mnt/f` 下安装 Linux `node_modules` 或运行 Git worktree，必须克隆至 WSL 原生 ext4（如 `~/Lingshu-swarm`）。
+- **严禁混用 Windows 与 Linux `node_modules`：** `@esbuild/win32-x64` 无法在 Linux 下执行（反之亦然）。请配合 `--skip-build` / `-SkipBuild` 复用预构建 `lib/`，或在各系统原生文件系统内独立安装依赖。
+
+---
+
 ## 四大支柱架构
 
 ```mermaid

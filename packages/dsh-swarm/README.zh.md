@@ -7,6 +7,28 @@
 
 ---
 
+## 用 AI 代理安装（Install with an AI Agent）
+
+如果你平时使用 **Claude Code、Cursor、Codex、Antigravity 或 DSH**，直接把下面这句话发给你的 AI 助手即可开装：
+
+> **给用户的一句话复制提示词：**
+> “请阅读 `https://github.com/TanPowasd/Lingshu-swarm`（`packages/dsh-swarm/README.zh.md` 的「用 AI 代理安装」），先检查我的系统、Node 与 `dsh` 版本，再询问我是安装到现有 `~/.dsh` 还是隔离沙盒；得到确认后再安装 `dsh-swarm`、跑完自检清单，并确认零残留进程。”
+
+### 给 AI 代理的确定性安装 SOP
+
+1. **环境预检（只读）：** 核对 `engines.node`（`^24.22.3 || >=26.13.1`）、`engines.dsh`（`>=0.3.0-rc.0 <0.4.0`）、`git` 以及 `~/.dsh` 是否存在：
+   - Windows（兼容 PowerShell 5.1+ — 使用 `;`，禁用 `&&`）：`node -v; git --version; Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; if (Get-Command dsh -ErrorAction SilentlyContinue) { dsh --version }; Test-Path "$env:USERPROFILE\.dsh"`
+   - WSL2 / Linux：`node -v; git --version; command -v dsh && dsh --version || echo "dsh: not found"; test -d "$HOME/.dsh" && echo "~/.dsh: exists" || echo "~/.dsh: absent"`
+2. **先询问再改动 `~/.dsh`：** 让用户选择 **路径 A**（安装到现有宿主 `~/.dsh/profiles/<profile>`；若为 `desktop` 需先完全退出客户端）或 **路径 B**（零污染隔离沙盒：`env/win/` 或 `~/.lingshu-swarm-clean/`）。
+3. **执行已验证路径（全真实参数）：**
+   - **路径 A1 — GitHub Release `.tgz`（免克隆）：** 从 [GitHub Releases（`latest`）](https://github.com/TanPowasd/Lingshu-swarm/releases/latest) 下载 `.tgz`，用 `sha256sum` / `Get-FileHash` 与 `gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets` 返回的 `.digest` 实时比对（勿把包自身哈希硬编码进包内文档），一致后执行 `dsh plugin --profile web add <tgz路径>`。
+   - **路径 A2 — 克隆仓库（`lib/` 已预构建）：** 在仓库根目录优先先跑 `-DryRun` / `--dry-run`，配合 `-SkipBuild` / `--skip-build` 秒装。Windows：`.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild`（仅在用户明确批准后加 `-Yes`）。WSL2/Linux（必须克隆至原生 ext4，严禁 `/mnt/c` 或 `/mnt/f`）：`bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build`（非交互仅在用户批准后加 `--yes`）。也可直接执行 `dsh plugin --profile web add ./packages/dsh-swarm`（自动通过 `cordis.patch.yml` 挂载 `id: dsh-swarm`）。
+   - **路径 B — 隔离沙盒：** Windows（全新克隆需先在 `env\win\` 就位 `node.exe` `v24.24.0` 与 `npm ci`）：`.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent` -> `.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7` -> `.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen`。WSL2 原生 ext4（`~/Lingshu-swarm`）：`bash env/wsl/setup-wsl.sh`（或 `.\scripts\dsh-wsl.ps1 -Setup`）-> `bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build` -> `bash scripts/dev-web-wsl.sh --skip-build --no-open`。
+4. **安装后强制自检：** 验证 `--dump-config` 包含 `id: dsh-swarm`（启用 `-RequirePwsh7` 时含 `pwsh-sandbox`）；从源码安装时确认 `lib/{index.js,protocol.js,client.js}` 存在；*（可选，在原生盘执行 `npm install --legacy-peer-deps` 后）* 运行 `npx vitest run test/unit.test.ts`（`41/41` 通过）；确认无残留后台 `dsh`/`node`/`pwsh` 进程。
+5. **AI 避坑铁律：** 未经许可绝不碰 `~/.dsh`/`.agents`；Windows 避开 `&&`/`||` 与 PS 5.1 编码/引号陷阱；WSL2 严禁在 `/mnt/c` 或 `/mnt/f` 安装 Linux `node_modules` 或跑 worktree；严禁混用 Windows 与 Linux `node_modules`。完整可复制脚本片段见 [`README.zh.md`](../../README.zh.md)。
+
+---
+
 ## 1. 核心特性一览
 
 - **极简 4 工具作用域挂载：** `swarm`、`post_message`、`read_board`、`swarm_wait`（均为 `host: 'independent'`），**仅在活跃 `/handoff` 的协调者与 worker 作用域内注册**，普通会话承受零提示词与工具 Schema 开销。

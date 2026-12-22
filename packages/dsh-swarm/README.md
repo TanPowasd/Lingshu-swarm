@@ -7,6 +7,28 @@
 
 ---
 
+## Install with an AI Agent
+
+If you use **Claude Code, Cursor, Codex, Antigravity, or DSH**, paste this one-line prompt directly into your AI assistant:
+
+> **Copy-paste prompt for users:**
+> "Read `https://github.com/TanPowasd/Lingshu-swarm` (`packages/dsh-swarm/README.md` 'Install with an AI Agent'), check my OS / Node / `dsh` version first, ask whether to install into my existing `~/.dsh` or an isolated sandbox, then install `dsh-swarm`, run the self-check checklist, and confirm zero lingering processes."
+
+### Deterministic SOP for AI Agents
+
+1. **Preflight (read-only):** Verify `engines.node` (`^24.22.3 || >=26.13.1`), `engines.dsh` (`>=0.3.0-rc.0 <0.4.0`), `git`, and whether `~/.dsh` exists:
+   - Windows (PowerShell 5.1+ safe — `;`, no `&&`): `node -v; git --version; Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; if (Get-Command dsh -ErrorAction SilentlyContinue) { dsh --version }; Test-Path "$env:USERPROFILE\.dsh"`
+   - WSL2 / Linux: `node -v; git --version; command -v dsh && dsh --version || echo "dsh: not found"; test -d "$HOME/.dsh" && echo "~/.dsh: exists" || echo "~/.dsh: absent"`
+2. **Ask before mutating `~/.dsh`:** Offer **Path A** (existing host `~/.dsh/profiles/<profile>`; quit Desktop first if `desktop`) vs. **Path B** (zero-pollution isolated sandbox under `env/win/` or `~/.lingshu-swarm-clean/`).
+3. **Run the chosen path (verified flags only):**
+   - **Path A1 — GitHub Release `.tgz` (no clone):** Fetch the latest `.tgz` from [GitHub Releases (`latest`)](https://github.com/TanPowasd/Lingshu-swarm/releases/latest), compare `sha256sum` / `Get-FileHash` against `gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets` `.digest` (do not hardcode the tarball hash inside the package), then run `dsh plugin --profile web add <path-to-tgz>`.
+   - **Path A2 — Cloned repo (`lib/` is prebuilt):** Run from repo root using `-SkipBuild` / `--skip-build` (and `-DryRun` / `--dry-run` first). Windows: `.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild` (pass `-Yes` only after explicit user approval). WSL2/Linux on native ext4 (never `/mnt/c` or `/mnt/f`): `bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build` (pass `--yes` only after explicit approval in non-interactive shells). Direct CLI `dsh plugin --profile web add ./packages/dsh-swarm` also auto-mounts `cordis.patch.yml` (`id: dsh-swarm`).
+   - **Path B — Isolated sandbox:** Windows (`env\win\node\node.exe` + `npm ci` in `env\win\` required if absent on a fresh clone): `.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent` -> `.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7` -> `.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen`. WSL2 ext4 (`~/Lingshu-swarm`): `bash env/wsl/setup-wsl.sh` (or `.\scripts\dsh-wsl.ps1 -Setup`) -> `bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build` -> `bash scripts/dev-web-wsl.sh --skip-build --no-open`.
+4. **Mandatory post-install self-check:** Verify `--dump-config` contains `id: dsh-swarm` (and `pwsh-sandbox` when `-RequirePwsh7` is used), confirm `lib/{index.js,protocol.js,client.js}` exist when installed from source, optionally run `npx vitest run test/unit.test.ts` (`41/41` after native `npm install --legacy-peer-deps`), and confirm `0` lingering background `dsh`/`node`/`pwsh` processes.
+5. **AI guardrails:** Never touch `~/.dsh` or `~/.agents` without consent; avoid `&&`/`||` and PS 5.1 quote/encoding bugs on Windows; never install Linux `node_modules` or run Git worktrees on WSL `/mnt/c` or `/mnt/f`; never mix Windows & Linux `node_modules`. See the full command snippets in [`README.md`](../../README.md).
+
+---
+
 ## 1. Key Capabilities
 
 - **Minimal 4-tool scoped surface:** `swarm`, `post_message`, `read_board`, and `swarm_wait` (all `host: 'independent'`), mounted **only** on active `/handoff` coordinator and worker scopes so ordinary `dsh` sessions incur zero prompt or schema overhead.

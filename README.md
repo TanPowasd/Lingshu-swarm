@@ -13,6 +13,133 @@ Invoke **`/handoff <objective>`** (or its full-parity alias **`/swarm <objective
 
 ---
 
+## Install with an AI Agent
+
+If you use **Claude Code, Cursor, Codex, Antigravity, or DSH**, paste this one-line prompt directly into your AI assistant:
+
+> **Copy-paste prompt for users:**
+> "Read `https://github.com/TanPowasd/Lingshu-swarm` (its `README.md` 'Install with an AI Agent' section), check my OS / Node / `dsh` version first, ask me whether to install into my existing `~/.dsh` or an isolated sandbox, then install `dsh-swarm`, run the post-install verification checklist, and confirm zero lingering processes."
+
+### For AI Agents — Deterministic Installation SOP
+
+#### Step 1: Environment Preflight (Read-Only)
+
+Run read-only checks first (`packages/dsh-swarm/package.json` requires `engines.node`: `^24.22.3 || >=26.13.1`, `engines.dsh`: `>=0.3.0-rc.0 <0.4.0`):
+
+```powershell
+# Windows (PowerShell 5.1+ safe — use `;`, not `&&`)
+node -v; git --version; Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; if (Get-Command dsh -ErrorAction SilentlyContinue) { dsh --version }; Test-Path "$env:USERPROFILE\.dsh"
+```
+
+```bash
+# WSL2 / Linux / macOS
+node -v; git --version; command -v dsh && dsh --version || echo "dsh: not found"; test -d "$HOME/.dsh" && echo "~/.dsh: exists" || echo "~/.dsh: absent"
+```
+
+#### Step 2: Ask the User Before Modifying `~/.dsh` (Mandatory Gate)
+
+Stop and ask the user to choose one option before writing to any profile:
+- **Path A (Existing Host `dsh`):** Modify the user's real `~/.dsh/profiles/<profile>` (`web` / `headless` / `desktop` — if `desktop`, ask the user to quit DeepSeek Harness Desktop first).
+- **Path B (Zero-Pollution Isolated Sandbox — Safest Default):** Keep everything inside `env/win/` (Windows + portable PowerShell `7.4.22`) or `~/.lingshu-swarm-clean/` (WSL2 native ext4). Real `~/.dsh` and `~/.agents` are never read or modified.
+
+#### Step 3: Execute the Chosen Path (Exact Verified Flags)
+
+##### Path A1 — Install from GitHub Release `.tgz` (No Clone Needed)
+
+Download `dsh-swarm-0.1.0.tgz` from [GitHub Releases (`latest`)](https://github.com/TanPowasd/Lingshu-swarm/releases/latest) and **always verify the official release digest online** (do not hardcode a tarball checksum inside the tarball itself):
+
+```bash
+# WSL2 / Linux (with gh CLI logged in or unauthenticated public repo access)
+TAG="$(gh release view --repo TanPowasd/Lingshu-swarm --json tagName -q .tagName)"
+ASSET="$(gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets -q '.assets[] | select(.name | endswith(".tgz")) | .name' | head -n1)"
+EXPECTED_DIGEST="$(gh release view "$TAG" --repo TanPowasd/Lingshu-swarm --json assets -q ".assets[] | select(.name==\"$ASSET\") | .digest")"
+gh release download "$TAG" --repo TanPowasd/Lingshu-swarm --pattern "$ASSET" --dir /tmp/dsh-swarm-dl
+ACTUAL_SHA256="$(sha256sum "/tmp/dsh-swarm-dl/$ASSET" | awk '{print $1}')"
+echo "Expected: $EXPECTED_DIGEST | Actual: sha256:$ACTUAL_SHA256"
+# Proceed ONLY when sha256:<ACTUAL_SHA256> matches EXPECTED_DIGEST exactly:
+dsh plugin --profile web add "/tmp/dsh-swarm-dl/$ASSET"
+rm -rf /tmp/dsh-swarm-dl
+```
+
+```powershell
+# Windows PowerShell 5.1+ (uses ConvertFrom-Json to avoid PS 5.1 quote-stripping)
+$dl = Join-Path $env:TEMP 'dsh-swarm-dl'; New-Item -ItemType Directory -Force $dl | Out-Null
+$rel = gh release view --repo TanPowasd/Lingshu-swarm --json tagName,assets | ConvertFrom-Json
+$asset = $rel.assets | Where-Object { $_.name.EndsWith('.tgz') } | Select-Object -First 1
+gh release download $rel.tagName --repo TanPowasd/Lingshu-swarm --pattern $asset.name --dir $dl
+$actual = (Get-FileHash -Algorithm SHA256 (Join-Path $dl $asset.name)).Hash.ToLowerInvariant()
+Write-Host "Expected: $($asset.digest) | Actual: sha256:$actual"
+# Proceed ONLY when "sha256:$actual" -eq $asset.digest:
+dsh plugin --profile web add (Join-Path $dl $asset.name)
+Remove-Item -Recurse -Force $dl
+```
+
+##### Path A2 — Clone Repo & Install into Existing Host `dsh` (Prebuilt `lib/` Ready)
+
+The repository ships prebuilt `packages/dsh-swarm/lib/{index,protocol,client}.js`, so `-SkipBuild` / `--skip-build` installs in seconds without running `npm install`:
+
+```powershell
+# Windows (global opt-in; omit -Yes for interactive 'yes' prompt, pass -Yes ONLY after user confirms)
+git clone https://github.com/TanPowasd/Lingshu-swarm.git
+Set-Location Lingshu-swarm
+.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild -DryRun
+.\scripts\install-dsh-swarm-win.ps1 -Target global -Profile web -SkipBuild
+# Alternative direct CLI (links packages/dsh-swarm and auto-mounts cordis.patch.yml):
+# dsh plugin --profile web add .\packages\dsh-swarm
+```
+
+```bash
+# WSL2 / Linux (clone onto native ext4 such as ~/Lingshu-swarm, NEVER /mnt/c or /mnt/f!)
+git clone https://github.com/TanPowasd/Lingshu-swarm.git ~/Lingshu-swarm
+cd ~/Lingshu-swarm
+bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build --dry-run
+bash scripts/install-dsh-swarm-wsl.sh --target global --profile web --skip-build
+# Non-interactive shell ONLY after user explicitly approves: add --yes
+# Alternative direct CLI (links packages/dsh-swarm and auto-mounts cordis.patch.yml):
+# dsh plugin --profile web add ./packages/dsh-swarm
+```
+
+> `packages/dsh-swarm/cordis.patch.yml` (`- insert: [{ id: dsh-swarm, name: dsh-swarm, config: {} }]`) is mounted automatically by `dsh plugin add` via `dsh.bundle.patch`. Override config in `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (full object replacement per `id`).
+
+##### Path B — Zero-Pollution Isolated Sandbox (Windows `pwsh 7` or WSL2 Native ext4)
+
+```powershell
+# Windows sandbox (note: env\win\node\ and env\win\node_modules\ are gitignored on fresh clones;
+# ensure Node v24.24.0 at env\win\node\node.exe + `npm ci` inside env\win\ first if absent)
+.\scripts\setup-pwsh7-win.ps1 -SkipIfPresent
+.\scripts\install-dsh-swarm-win.ps1 -Target sandbox -Profile web -SkipBuild -RequirePwsh7
+.\scripts\dev-web-win.ps1 -SkipBuild -RequirePwsh7 -NoOpen
+```
+
+```bash
+# WSL2 native ext4 sandbox (setup-wsl.sh auto-installs SHA-256-verified Node v24.24.0 + pnpm + dsh 0.3.0-rc.4)
+# From Windows PowerShell: .\scripts\dsh-wsl.ps1 -CheckOnly ; .\scripts\dsh-wsl.ps1 -Setup
+git clone https://github.com/TanPowasd/Lingshu-swarm.git ~/Lingshu-swarm
+cd ~/Lingshu-swarm
+bash env/wsl/setup-wsl.sh
+bash scripts/install-dsh-swarm-wsl.sh --target sandbox --profile web --skip-build
+bash scripts/dev-web-wsl.sh --skip-build --no-open
+```
+
+#### Step 4: Mandatory Post-Install Self-Check
+
+1. Confirm composed config mounts `id: dsh-swarm` (and `pwsh-sandbox` pointing to `env\win\pwsh\pwsh.exe` when running Windows sandbox with `-RequirePwsh7`):
+   - Host `dsh`: `dsh web --dump-config` (check for `id: dsh-swarm`)
+   - Windows sandbox: `$env:LINGSHU_REQUIRE_PWSH7='1'; .\scripts\dsh-win.ps1 --profile web --dump-config`
+   - WSL2 sandbox: `bash scripts/dsh-wsl.sh web --dump-config`
+2. If installed from a cloned repo, verify prebuilt bundles exist: `packages/dsh-swarm/lib/{index.js,protocol.js,client.js}`.
+3. *(Optional, only after `npm install --legacy-peer-deps` in `packages/dsh-swarm` on native OS filesystem)* Run `npx vitest run test/unit.test.ts` (expect `41/41` passed, including the 4 Phase E microkernel gates).
+4. Confirm zero lingering background `dsh`/`node`/`pwsh` server processes remain from verification (use `--no-open` and stop any smoke server cleanly after probing).
+
+#### Step 5: Hard Pitfalls for AI Agents
+
+- **Never modify `~/.dsh` or `~/.agents` without explicit user consent.** Default to `--dry-run` / `-DryRun` and Path B sandbox first.
+- **Windows PowerShell 5.1 traps:** Never use `&&` or `||` (use `;` and check `$LASTEXITCODE`). Prefer `pwsh 7` (`env\win\pwsh\pwsh.exe`) or our `.ps1` wrappers, which handle UTF-8 no-BOM and PS 5.1 quote-stripping.
+- **WSL2 `/mnt/<drive>` trap:** NEVER run `npm install` for Linux `node_modules` or run Git worktrees inside `/mnt/c` or `/mnt/f` — always clone onto WSL native ext4 (e.g., `~/Lingshu-swarm`).
+- **Never mix Windows & Linux `node_modules`:** `@esbuild/win32-x64` cannot run under Linux (and vice versa). Reuse prebuilt `lib/` with `--skip-build` / `-SkipBuild`, or install `node_modules` separately inside each OS's native filesystem.
+
+---
+
 ## Four-Pillar Architecture
 
 ```mermaid
