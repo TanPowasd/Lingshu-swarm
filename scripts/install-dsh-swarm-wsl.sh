@@ -207,8 +207,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   esac
   if [ ! -d "$PKG_DIR/node_modules/@esbuild/$ESBUILD_ARCH" ]; then
     printf 'ERROR: packages/dsh-swarm/node_modules is missing @esbuild/%s (likely installed from Windows on /mnt/).\n' "$ESBUILD_ARCH" >&2
-    if [ -f "$PKG_DIR/lib/index.js" ] && [ -f "$PKG_DIR/lib/protocol.js" ] && [ -f "$PKG_DIR/lib/client.js" ]; then
-      printf 'Prebuilt lib/{index,protocol,client}.js exist; re-run with --skip-build:\n' >&2
+    if [ -f "$PKG_DIR/lib/index.js" ] && [ -f "$PKG_DIR/lib/platform.js" ] && [ -f "$PKG_DIR/lib/client.js" ]; then
+      printf 'Prebuilt lib/{index,platform,client}.js exist; re-run with --skip-build:\n' >&2
       printf '  bash scripts/install-dsh-swarm-wsl.sh --target %s --profile %s --skip-build\n' "$TARGET" "$PROFILE" >&2
     else
       printf 'Clone this repo to WSL-native ext4 and run: npm install --no-package-lock --legacy-peer-deps inside packages/dsh-swarm.\n' >&2

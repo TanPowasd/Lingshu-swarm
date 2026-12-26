@@ -1,0 +1,4 @@
+interface:
+  display_name: "灵枢项目记忆"
+  short_description: "核对项目历史决定、来源引用与适用范围，整理经审核的项目记忆"
+  default_prompt: "使用 $lingshu-memory 核对这个项目上一次决定的依据，附原文引用，并说明哪些结论仍需验证。"

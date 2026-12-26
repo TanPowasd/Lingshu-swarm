@@ -1,0 +1,13 @@
+{
+  "name": "lingshu-handoff",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "lingshu": { "releaseFiles": { "offline/handoff-brief.mjs": "lib/brief.js" } },
+  "devDependencies": { "esbuild": "0.25.12", "zod": "4.6.6" },
+  "scripts": {
+    "build": "node pack.mjs",
+    "build:cli": "node scripts/build-cli.mjs",
+    "export:skill": "node scripts/export-skill.mjs"
+  }
+}

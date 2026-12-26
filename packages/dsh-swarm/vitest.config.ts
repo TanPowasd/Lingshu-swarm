@@ -1,31 +1,21 @@
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
 import { defineConfig } from 'vitest/config'
+import { resolveDshRuntime } from './scripts/runtime.mjs'
 
-const rootDir = fileURLToPath(new URL('.', import.meta.url))
-
-function resolveDshRuntimeEntry(): string {
-  const candidates = [
-    process.env.LINGSHU_DSH_RUNTIME_DIR ? resolve(process.env.LINGSHU_DSH_RUNTIME_DIR, 'package.json') : '',
-    process.platform === 'win32' ? resolve(rootDir, '../../env/win/package.json') : '',
-    resolve(rootDir, '../../env/wsl/package.json'),
-    process.env.LINGSHU_WSL_CLEAN_ROOT ? resolve(process.env.LINGSHU_WSL_CLEAN_ROOT, 'runtime/package.json') : '',
-    resolve(homedir(), '.lingshu-swarm-clean/runtime/package.json'),
-    resolve(rootDir, '../../env/win/package.json'),
-  ].filter(Boolean)
-  for (const pkgJson of candidates) {
-    if (existsSync(resolve(pkgJson, '../node_modules/@deepseek-ai/cordis'))) {
-      return pkgJson
-    }
-  }
-  return resolve(rootDir, '../../env/win/package.json')
-}
-
-const dshRuntimeEntry = resolveDshRuntimeEntry()
+const dshRuntimeEntry = resolve(resolveDshRuntime(), 'package.json')
+const fixtures = resolve(import.meta.dirname, '../../integration/prepare.ts')
 
 export default defineConfig({
+  esbuild: { jsx: 'automatic' },
+  resolve: {
+    dedupe: ['react', 'react-dom', 'zod', 'vitest', 'postcss'],
+    alias: {
+      'dsh-swarm/hooks': resolve(import.meta.dirname, 'src/kernel/hook-gateway.ts'),
+      'dsh-swarm/platform': resolve(import.meta.dirname, 'src/platform/host.ts'),
+      '@deepseek-ai/schemastery': resolve(import.meta.dirname, 'node_modules/@deepseek-ai/schemastery/lib/index.mjs'),
+    },
+  },
   plugins: [
     {
       name: 'resolve-dsh-runtime',
@@ -40,6 +30,9 @@ export default defineConfig({
   ],
   test: {
     environment: 'node',
-    include: ['test/**/*.test.{ts,tsx}'],
+    globalSetup: process.env.npm_lifecycle_event !== 'test:core' && existsSync(fixtures) ? [fixtures] : [],
+    // Concurrent worktree, pnpm and browser suites otherwise contend for Windows file handles.
+    fileParallelism: process.platform !== 'win32',
+    include: ['test/**/*.test.{ts,tsx}', '../lingshu-*/test/**/*.test.{ts,tsx}', '../../integration/test/**/*.test.ts'],
   },
 })

@@ -1,5 +1,9 @@
 # Dependencies
 node_modules/
+packages/dsh-swarm/lib/types/
+packages/dsh-swarm/extensions/*/dist/
+packages/lingshu-*/dist/
+packages/dsh-swarm/tools/stage-modules.mjs
 
 # Isolated Windows runtime binaries & mutable sandbox state
 env/win/node/

@@ -1,0 +1,10 @@
+{
+  "format": "lingshu-module/v1",
+  "kind": "native",
+  "id": "skydive",
+  "version": "1.1.0",
+  "title": "Skydive · 后台协作",
+  "author": "灵枢",
+  "description": "连接真实浏览器标签页和 Windows 应用，在后台点击、滚动和输入。可用模型指引或直接选择控件，默认只标注。",
+  "inject": ["agents", "llm"]
+}

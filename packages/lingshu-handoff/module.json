@@ -1,0 +1,21 @@
+{
+  "format": "lingshu-module/v1",
+  "kind": "native",
+  "id": "handoff",
+  "version": "1.0.0",
+  "author": "灵枢",
+  "title": "蜂群协作",
+  "description": "用 /handoff 分工、管理工作树、验收并交接任务。",
+  "inject": [
+    "agents",
+    "commands",
+    "llm",
+    "sessions",
+    "sessionProjections",
+    "systemPrompt",
+    "tools"
+  ],
+  "after": [
+    "memory"
+  ]
+}

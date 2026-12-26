@@ -1,5 +1,7 @@
 # 架构咨询建议：评估“四大支柱”核心方案（`Git Tree` + `唤醒` + `公共板` + `LLMnotBook`）
 
+> **历史版本说明** 下文保留早期 Handoff 的设计与测试背景。当前插件已将协作与项目记忆拆分。功能配置和开发见[扩展指南](features.zh.md)，LLMnotBook 的直接调用、授权和人工收录流程见[项目记忆](project-memory.zh.md)。
+
 > **文档定位：** 坦诚直率的英文架构咨询建议的 1:1 简体中文镜像（`docs/four-pillar-advisory.zh.md`，精炼紧凑、零废话），对应英文原版 [`docs/four-pillar-advisory.md`](four-pillar-advisory.md)。
 >
 > **核心结论先行：** **你提出的四大支柱直觉有 80% 是完全正确的。** 我们此前 1,347 行的规范（`docs/dsh-swarm-architecture.zh.md`）在 V1 阶段确实过度设计了（塞入了 7 个工具、5 种记录类型、5 个 UI 界面以及脆弱的 Shell 正则守卫）。将 `dsh-swarm` 聚焦在 **`Git Tree` + `唤醒 (Wakeup)` + `公共板 (Public Board)` + `LLMnotBook`** 上，可以在保留所有真正决定质量的关键杠杆的前提下将 V1 复杂度削减约 70% — **前提是**我们必须工程化绕开 4 个真实存在的运行时陷阱（包括 **`LLMnotBook@0.6.0` 内部的 3 个硬性代码级冲突**），并保留一层约 250 行代码的极小粘合层。

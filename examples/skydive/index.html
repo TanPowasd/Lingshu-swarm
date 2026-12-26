@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>灵枢 · 桌面协作交互演练</title>
+<style>:root{--bg:#f5f6f3;--ink:#172d2c;--muted:#5c6e6c;--line:#dfe5e1;--green:#08776a;--dark:#134743;--soft:#e3f2ec;--gold:#926018;--accent:#536adb;--shadow:0 6px 18px #183c3706;--mono:ui-monospace,Consolas,monospace;font:15px/1.56 "Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body,p,h1,h2,h3,ol{margin:0}
+button,a{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:none;padding:0}
+button:disabled{opacity:.42;cursor:default}
+button:focus-visible,a:focus-visible{outline:3px solid #6a82ea;outline-offset:3px}
+button:active:not(:disabled){transform:translateY(1px)}
+button svg,.tools svg,.titlebar svg,.wave{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.shell{margin:0 auto;width:min(1224px,calc(100% - 84px))}
+header{background:#fff;border-bottom:1px solid var(--line)}
+.nav,.brand,nav,.badge,.heading,.btn,.twin,.consoleTop,.tracehead,.foot,.deskHead,.titlebar,.docname,.tools,.mockcontrol,.reporttop,.metric,.caption,.dock,.stop,.refs{display:flex;align-items:center}
+.nav{height:72px;justify-content:space-between}
+.brand{gap:10px;font-size:19px;font-weight:720;letter-spacing:-.035em}
+.brandicon{width:35px;height:35px}
+.brand i{width:1px;height:17px;background:var(--line);margin:0 3px}
+.brand .sub{font-size:15px;font-weight:500;color:var(--muted)}
+nav{height:100%;gap:34px;margin-right:70px}
+nav button{font-size:14px;font-weight:550;color:var(--muted);height:100%;position:relative}
+nav button[aria-pressed="true"],nav button:hover{color:var(--green)}
+nav button[aria-pressed="true"]::after{content:"";height:3px;border-radius:2px 2px 0 0;background:var(--green);position:absolute;inset:auto 0 0}
+.badge,.mocklabel,.monitor,.save,#pill,.phaseNum,.caption,.reporttop,#inputTag,#version,.foot,.eyebrow,.textlink{font-size:12px}
+.badge,#pill{background:var(--soft);color:#106a5c;gap:7px;font-weight:600;border-radius:20px;padding:4px 10px;white-space:nowrap}
+.badge i,.dot,.key,.stop i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green)}
+.heading{justify-content:space-between;gap:20px;margin:35px 0 25px}
+.eyebrow{display:flex;gap:10px;align-items:center;letter-spacing:.115em;color:var(--green);font-weight:650}
+.eyebrow i{background:currentColor;width:18px;height:1px}
+h1{font-size:clamp(26px,2.45vw,38px);line-height:1.35;letter-spacing:-.04em;margin:6px 0 8px;font-weight:700}
+.heading p,.note,.sheet p,.cards p,.callout p,.foot{color:var(--muted);font-size:14px}
+.btn{justify-content:center;gap:8px;border-radius:10px;border:1px solid var(--line);padding:11px 14px;background:white;color:var(--ink);font-size:14px;font-weight:580;line-height:1.35;min-height:42px}
+.btn:hover:not(:disabled){border-color:#88b8aa;background:#f2faf6}
+.btn.plain{flex-shrink:0;background:transparent;color:#3b5451}
+.btn.primary{background:var(--green);color:white;border-color:var(--green)}
+.btn.primary:hover{background:#056357}
+.btn.caution{background:#915421;border-color:#915421;color:white}
+.btn.caution:hover:not(:disabled){background:#794315}
+.layout{display:grid;grid-template-columns:minmax(0,1.84fr) minmax(340px,1fr);gap:21px;align-items:stretch}
+.desk,.console,.sheet,.cards article{border-radius:20px;border:1px solid var(--line);box-shadow:var(--shadow);min-width:0}
+.desk{position:relative;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;padding:18px 28px 24px;border-color:#d5e4de;background:radial-gradient(ellipse at 0% 100%,#d6ebe4,transparent 64%),radial-gradient(ellipse at 98% 14%,#dcdfed,transparent 62%),#e8eeed}
+.desk::before{content:"";position:absolute;inset:0;z-index:-1;opacity:.20;background-image:radial-gradient(#7c9790 0.8px,transparent 0.9px);background-size:16px 16px}
+.deskHead{justify-content:space-between;margin:0 0 13px;color:#435d57}
+.dot{background:#678e82;margin-right:7px;vertical-align:2px}
+.window{background:#fff;border-radius:13px;box-shadow:0 13px 34px #193a3512,0 1px 5px #203d3520;overflow:hidden;position:relative;display:flex;flex-direction:column;flex:1}
+.titlebar,.tools{border-bottom:1px solid #e9eced;padding:0 21px;gap:13px;font-size:13px}
+.titlebar{min-height:46px;background:#fafbfb}
+.docname{gap:7px;font-weight:650}
+.docname svg{color:#5a6ec4}
+.save,.windowGlyphs,.source{color:#6a787e}
+.windowGlyphs,.send,.source{margin-left:auto}
+.tools{min-height:54px}
+.dummy{color:#4b5d68;font-size:14px;border-right:1px solid #e0e5e9;line-height:19px;padding-right:15px}
+.mockcontrol{gap:6px;font-size:12px;border-radius:7px;min-height:30px;padding:4px 9px;border:1px solid #e1e6eb;position:relative;background:white;color:#3a4f5e}
+.mockcontrol svg{width:15px;height:15px}
+.chevron{font-size:15px;line-height:12px;position:relative;top:-2px}
+.send{color:#4d64b4;background:#f2f5ff;border-color:#e0e7f9;font-weight:600}
+.mockcontrol.pointed{outline:2px solid var(--green);outline-offset:3px}
+.overlay{position:absolute;z-index:2;width:max-content;max-width:calc(100% - 20px);color:white;padding:8px 13px;background:#0d5047;border-radius:9px;box-shadow:0 5px 16px #023f3833;pointer-events:none;font-size:13px;text-align:center}
+.pointer{position:absolute;left:var(--at);top:-30px;width:26px;filter:drop-shadow(0 2px 3px #173f3944)}
+.overlay strong{font-weight:500}
+.window[data-tip="chartBtn"] .reporttop{justify-content:flex-end}
+.window[data-tip="chartBtn"] .reporttop span:first-child,
+.window[data-tip="sendBtn"] .reporttop span:last-child{display:none}
+@media(max-width:500px){
+.window:not([data-tip=""]) .reporttop{min-height:22px;visibility:hidden}
+.window .overlay{font-size:11px;padding:6px 10px}
+.window .pointer{width:20px;top:-23px}
+}
+.report{padding:24px 31px 20px;flex:1;display:flex;flex-direction:column}
+.reporttop{justify-content:space-between;font:600 11px var(--mono);letter-spacing:.08em;color:#70838a}
+.report h2{font-size:17px;margin-top:13px;line-height:1.35}
+.metric{gap:10px;margin:1px 0 5px}
+.metric strong{font:650 32px/1.3 "Segoe UI",system-ui;letter-spacing:-.04em}
+.metric span{padding:2px 6px;border-radius:6px;color:#0f755b;font-weight:600;font-size:12px;background:#e5f6ee}
+.metric small{color:#6f7e84;font-size:12px}
+#plot{position:relative;min-height:146px;flex:1;max-height:225px}
+#plot svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.caption{gap:7px;color:#465962;margin-top:13px}
+.key{background:var(--accent);border-radius:2px;width:9px;height:9px}
+.dock{background:#103b38;color:white;box-shadow:0 4px 8px #0638361c;border:1px solid #ffffff3d;border-radius:14px;padding:14px 17px;gap:15px;margin-top:19px;min-height:80px}
+.wave{height:25px;width:34px;stroke-width:2.65;color:#bdedac}
+.dock p{font-size:14px;font-weight:550;margin-top:2px;line-height:1.55}
+#inputTag{color:#b3d0c7}
+.stop{border:1px solid #ffffff48;color:white;border-radius:9px;padding:7px 12px;font-size:13px;gap:6px;margin-left:auto;flex-shrink:0}
+.stop i{background:#ffaf93;border-radius:2px;width:9px;height:9px}
+.stop:hover:not(:disabled){background:#ffffff20}
+.console,.sheet,.cards article{background:#fff}
+.console{display:flex;flex-direction:column;padding:24px 24px 18px}
+.consoleTop,.tracehead{justify-content:space-between}
+.consoleTop strong{font-size:16px}
+#pill[data-tone="hold"]{background:#fff0d8;color:#875119}
+#pill[data-tone="halt"]{background:#fce9e4;color:#994b32}
+.callout{margin:18px 0 15px}
+.phaseNum{font-weight:600;color:var(--green);font-family:var(--mono);letter-spacing:.055em}
+.callout h2{font-size:22px;letter-spacing:-.025em;line-height:1.45;margin:4px 0 5px}
+.callout p{line-height:1.75;min-height:49px}
+.actions{display:grid;gap:8px}
+.divider{font-size:12px;color:#677a75;display:flex;align-items:center;gap:10px;margin:18px 0 9px}
+.divider::after{content:"";flex:1;height:1px;background:var(--line)}
+.twin{gap:8px}
+.twin .btn{flex:1;padding:9px 4px;min-height:38px;font-size:13px;font-weight:520}
+.tracehead{margin:22px 0 9px;padding-top:18px;border-top:1px solid var(--line)}
+.tracehead h3{font-size:14px}
+#version{color:#577069;font-family:var(--mono)}
+#history{list-style:none;padding:0;min-height:83px}
+#history li{font-size:13px;display:flex;gap:9px;align-items:flex-start;margin:8px 0;color:#45605d;line-height:1.65}
+#history li:last-child{color:var(--ink)}
+#history li b{font-size:11px;font-weight:600;padding:2px 6px;line-height:1.6;background:#edf3f1;border-radius:5px;flex-shrink:0;color:#236450}
+#history [data-kind="block"] b{color:#9b4624;background:#fff0e7}
+#history [data-kind="ask"] b{color:#885716;background:#fff4d9}
+.textlink{color:var(--green);text-align:left;margin:5px 0 0}
+.foot{justify-content:space-between;margin:17px 1px 30px;gap:10px;font-size:13px;flex-wrap:wrap}
+.foot b{color:var(--green);font-weight:600}
+kbd{background:white;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;color:#455a58}
+#escapeNotice{background:#103b38;color:white;border-radius:11px;padding:10px 16px;position:fixed;bottom:26px;left:50%;transform:translateX(-50%);z-index:5}
+.infoGrid,.cards{display:grid;gap:20px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.sheet{padding:27px 28px}
+.sheet h2{font-size:20px;margin-bottom:7px}
+.sheet.teal{background:#133e3a;border-color:#133e3a;color:white}
+.sheet.teal p{color:#c6dcd7}
+.flow{margin-top:23px;display:grid;gap:9px}
+.flow div{display:grid;grid-template-columns:40px repeat(12,minmax(0,1fr));align-items:center;gap:3px;font-size:12px;font-weight:500;min-height:38px}
+.flow b{font-weight:500}
+.flow span{display:flex;align-items:center;justify-content:center;text-align:center;padding:5px 2px;min-height:38px;border-radius:7px;background:#e7eef0;color:#2f5153}
+.live span{background:#bdebc9;color:#0f4940}
+.live .change{background:#ffdfab;color:#7a4e17}
+.cards{grid-template-columns:repeat(3,minmax(0,1fr));margin:20px 0}
+.cards article{display:flex;flex-direction:column;gap:6px;padding:22px 25px}
+.cards article span{font-size:13px;color:var(--muted)}
+.cards strong{font-size:26px;color:var(--dark)}
+.note,.refs{margin:20px 0}
+.refs{gap:22px;flex-wrap:wrap;color:var(--green);font-size:14px}
+.planCard{display:flex;flex-direction:column;gap:22px;margin-bottom:30px}
+.stages{list-style:none;padding:0}
+.stages li{display:flex;gap:16px;margin-bottom:20px;align-items:flex-start}
+.stages b{background:var(--soft);padding:7px;color:var(--green);border-radius:8px;font:600 14px var(--mono)}
+.stages strong,.constraint h2{font-size:17px}
+.planCard p{margin-top:4px;line-height:1.7}
+@media(max-width:1040px){.shell{width:calc(100% - 42px)}.desk{padding:15px 18px 20px}.layout{gap:14px}.report{padding:20px}.console{padding:20px}.dummy{display:none}.sheet{padding:22px 20px}.dock{padding:12px 14px;gap:10px}}
+@media(max-width:820px){.layout,.infoGrid,.cards{grid-template-columns:1fr}.shell{width:min(680px,calc(100% - 32px))}.nav{height:auto;flex-wrap:wrap;padding-top:13px}.brand{font-size:17px}.brandicon{height:30px;width:30px}.brand .sub{font-size:14px}nav{margin:0;order:3;width:100%;height:48px;justify-content:space-between;gap:0}nav button{padding:0 6px}.heading{margin:22px 0 15px;gap:10px;align-items:flex-start;position:relative}.heading p{font-size:13px}.heading .btn{position:absolute;right:0;top:-4px;font-size:12px;border:0;padding:0;min-height:26px}.heading h1{margin:12px 0 5px}.report{padding:16px 20px}#plot{min-height:150px}.dock{margin-top:13px;min-height:64px}.callout p{min-height:0}.console{padding:20px}.cards,.infoGrid{gap:12px}.planCard{margin:0}.planCard:last-child{margin-bottom:25px}}
+@media(max-width:500px){.shell{width:calc(100% - 24px)}h1{font-size:23px}.eyebrow{font-size:11px}.desk{padding:11px}.deskHead{margin:0 2px 8px}.tools,.titlebar{padding:0 12px;gap:7px}.tools{min-height:47px}.titlebar{min-height:37px}.mockcontrol{padding:4px 6px;gap:5px}.windowGlyphs{font-size:11px}.report{padding:13px 14px}.report h2{font-size:15px;margin-top:8px}.metric strong{font-size:25px}.metric small,.caption,.monitor,.save{font-size:11px}.caption{margin-top:6px}#plot{min-height:117px}.dock{gap:9px;padding:10px}.wave{width:22px}.stop{padding:7px 8px}.dock p{font-size:13px}.overlay{font-size:12px}.callout{margin:13px 0}.callout h2{font-size:20px}.flow div{font-size:11px;grid-template-columns:32px repeat(12,minmax(0,1fr))}.sheet{padding:18px 15px}.cards article{padding:16px}.refs{gap:10px}.foot{font-size:12px}.console{padding:16px}}
+@media(min-width:501px) and (max-width:820px){
+  .desk{padding:12px 16px 16px}
+  .heading{margin-top:17px}
+  .deskHead{margin-bottom:8px}
+  .report{padding:13px 21px}
+  .report h2{margin-top:8px}
+  #plot{min-height:110px}
+  .titlebar{min-height:40px}
+  .tools{min-height:48px}
+  .caption{margin-top:6px}
+  .dock{padding:10px 14px}
+  .actions:has(> :nth-child(2)){grid-template-columns:1fr 1fr}
+}
+@media(max-width:820px){
+  .phaseNum,.consoleTop strong{display:none}
+  #lab .heading{margin:16px 0 12px}
+  #lab .heading p{font-size:12px}
+  .console{position:relative;padding:14px}
+  .consoleTop{position:absolute;right:12px;top:14px}
+  .callout{display:contents}
+  .callout h2{order:-2;margin:0 0 10px;font-size:17px;padding-right:73px}
+  .actions{order:-1;margin-bottom:10px}
+  .callout p{font-size:13px}
+}
+@media(max-width:500px){
+  #lab .widehint{display:none}
+  .report{padding-block:10px}
+  #plot{min-height:102px}
+  .heading h1{font-size:22px}
+}
+@media(prefers-reduced-motion:no-preference){button{transition:background .15s,border-color .15s}.overlay{animation:appear .25s ease-out}@keyframes appear{from{opacity:0;transform:translateY(4px)}}}</style>
+</head>
+<body>
+<header>
+  <div class="shell nav">
+    <div class="brand">
+      <svg class="brandicon" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#123c39"/><path d="M18 5.5C18 12.5 23.5 18 30.5 18 23.5 18 18 23.5 18 30.5 18 23.5 12.5 18 5.5 18 12.5 18 18 12.5 18 5.5Z" fill="#c6ed97"/><circle cx="26" cy="10" r="2" fill="#fafdfa"/></svg>
+      <span>灵枢</span><i></i><span class="sub">桌面协作</span>
+    </div>
+    <nav aria-label="内容"><button data-view="lab" aria-pressed="true">交互演练</button><button data-view="how" aria-pressed="false">工作原理</button><button data-view="plan" aria-pressed="false">接入方案</button></nav>
+    <span class="badge"><i></i>离线原型</span>
+  </div>
+</header>
+<main class="shell">
+<section id="lab">
+  <div class="heading">
+    <div>
+      <div class="eyebrow">SKYDIVE <i></i> 灵枢交互设计</div>
+      <h1>改口后，周报还会发出去吗？</h1>
+      <p><span class="widehint">在模拟窗口里试试改图、临时改口和接管。</span>这里不会访问桌面、麦克风或聊天账号。</p>
+    </div>
+    <button id="reset" class="btn plain"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6"/></svg>重新演练</button>
+  </div>
+  <div class="layout">
+    <article class="desk" aria-label="模拟周报窗口">
+      <div class="deskHead">
+        <span class="mocklabel"><span class="dot"></span>模拟窗口</span>
+        <span class="monitor" id="scope">仅此文档</span>
+      </div>
+      <section class="window">
+        <div class="titlebar">
+          <span class="docname">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h11l5 5v13H4zM14 3v6h6M8 13h8m-8 4h5"/></svg>团队周报
+          </span>
+          <span id="fileState" class="save">本地草稿</span><span class="windowGlyphs" aria-hidden="true">−　□　×</span>
+        </div>
+        <div class="tools">
+          <span class="dummy"><b>B</b>　<i>I</i>　<u>U</u></span>
+          <span class="mockcontrol" id="chartBtn">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v16h18M8 14v-4m5 4V6m5 8v-2"/></svg>
+            <span id="chartType">折线图</span><span class="chevron">⌄</span>
+          </span>
+          <span class="mockcontrol send" id="sendBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10l8 3 3 8 7-18zM11 13 21 3"/></svg><span id="sendText">发送给运营组</span></span>
+        </div>
+        <div class="report">
+          <div class="reporttop"><span>WEEKLY REPORT</span><span>12.14 — 12.20</span></div>
+          <h2>本周新增订阅</h2>
+          <div class="metric"><strong>1,284</strong><span>↑ 12.2%</span><small>较上周</small></div>
+          <div id="plot" role="img" aria-label="七天新增订阅的示例图表"></div>
+          <div class="caption"><span class="key"></span>新增订阅人数 <span class="source">示例数据</span></div>
+        </div>
+        <div class="overlay" id="overlay" hidden><span class="pointer" aria-hidden="true"><svg viewBox="0 0 32 36"><path d="M3 2v27l8-7 6 12 6-3-6-11 11-1Z" fill="#0a5552" stroke="white" stroke-width="2.2" stroke-linejoin="round"/></svg></span><strong id="overlayText"></strong></div>
+      </section>
+      <div class="dock" id="dock">
+        <svg class="wave" viewBox="0 0 34 26" aria-hidden="true"><path d="M2 11v4m5-8v12m5-16v20m5-14v8m5-12v16m5-14v12m5-8v4"/></svg>
+        <div><span id="inputTag">示例指令</span><p id="voiceLine"></p></div>
+        <button id="stop" class="stop" disabled title="停止当前演练，也可在本页一秒内连按两次 Esc"><i></i>停止</button>
+      </div>
+    </article>
+    <aside class="console" aria-label="控制与确认">
+      <div class="consoleTop"><strong>协作控制</strong><span id="pill"></span></div>
+      <div class="callout" role="status" aria-live="polite">
+        <span class="phaseNum" id="phaseNum"></span>
+        <h2 id="stateTitle"></h2>
+        <p id="stateDesc"></p>
+      </div>
+      <div class="actions" id="actions"></div>
+      <div class="intervene">
+        <div class="divider"><span>模拟外部变化</span></div>
+        <div class="twin">
+          <button class="btn subtle" id="takeover"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/></svg>用户接管</button>
+          <button class="btn subtle" id="windowChange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5H3v12h3m3-7h12v10H9zM17 3l4 3-4 2"/></svg>窗口变化</button>
+        </div>
+      </div>
+      <div class="tracehead"><h3>动作记录</h3><span id="version"></span></div>
+      <ol id="history" aria-label="最近的演练事件"></ol>
+      <button id="allEvents" class="textlink" hidden>查看全部记录</button>
+    </aside>
+  </div>
+  <div class="foot"><span><b>试一试</b>　等待确认时换个窗口，观察原确认是否还有效。</span><span>本页内按 <kbd>Esc</kbd> × 2 停止</span></div>
+</section>
+<section id="how" hidden>
+  <div class="heading"><div><div class="eyebrow">01 <i></i> 公开机制</div><h1>为什么能边说边做？</h1>
+    <p>持续观察使最新画面与追加指令可以在动作进行时进入模型。下图表示先后关系，长度不代表实测时间。</p></div></div>
+  <div class="infoGrid">
+    <div class="sheet">
+      <h2>逐步请求截图</h2>
+      <p>每一步做完，再取画面，接着决定下一步。</p>
+      <div class="flow serial">
+        <div><b>观察</b><span style="grid-column:2/4">取画面</span><span style="grid-column:9/11">再取画面</span></div>
+        <div><b>决策</b><span style="grid-column:4/7">选择动作</span><span style="grid-column:11/14">下一步</span></div>
+        <div><b>操作</b><span style="grid-column:7/9">执行</span></div>
+      </div>
+    </div>
+    <div class="sheet teal">
+      <h2>持续接收画面与声音</h2>
+      <p>执行改图时，用户说“先别发”，新的指令可以及时改变后续操作。</p>
+      <div class="flow live">
+        <div><b>画面</b><span style="grid-column:2/14">持续观察屏幕变化</span></div>
+        <div><b>语音</b><span style="grid-column:2/7">改图并发送</span><span class="change" style="grid-column:7/11">先别发</span></div>
+        <div><b>操作</b><span style="grid-column:4/8">修改图表</span><span style="grid-column:9/14">停止后续发送</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="cards">
+    <article><span>反应速度</span><strong>17× / 26×</strong><p>同一模型在默认、最快档看到新信息并做出点击的速度，相对旧方案的快速档。</p></article>
+    <article><span>任务耗时</span><strong>11 → 2 分钟</strong><p>官方在 OSWorld 2.1 上报告的约数，准确性相近。应用加载时间仍是限制。</p></article>
+    <article><span>执行前防护</span><strong>两级检查</strong><p>快速检测后，部分内容进入更深入的推理检查。检查可以在动作发生前干预。</p></article>
+  </div>
+  <p class="note">这些是 OpenAI 的产品说明和评测结果。灵枢原型使用预置状态，未接入模型。画面帧率、模型内部调度和专用传输协议在所查材料中没有公开。</p>
+  <div class="refs"><a href="https://openai.com/index/meet-skydive/" target="_blank" rel="noreferrer">OpenAI 发布说明 ↗</a><a href="https://learn.chatgpt.com/docs/features/skydive" target="_blank" rel="noreferrer">交互指南 ↗</a><a href="https://deploymentsafety.openai.com/gpt-6-1-terra/skydive" target="_blank" rel="noreferrer">系统卡第 10 节 ↗</a></div>
+</section>
+<section id="plan" hidden>
+  <div class="heading"><div><div class="eyebrow">02 <i></i> 灵枢方案</div><h1>先让用户随时拿回控制权</h1><p>建议以独立原生模块接入功能中心。以下为设计提案，当前页面不会注册或运行桌面服务。</p></div></div>
+  <div class="infoGrid">
+    <div class="sheet planCard">
+      <span class="eyebrow">执行路径</span>
+      <ol class="stages">
+        <li><b>01</b><div><strong>用户选择窗口和操作范围</strong><p>默认只标注。麦克风、截图和操作分别授权。</p></div></li>
+        <li><b>02</b><div><strong>按当前窗口读取控件</strong><p>优先读取无障碍树。信息不足且获准时，按需截取当前窗口。</p></div></li>
+        <li><b>03</b><div><strong>模型提出动作，宿主逐个核对</strong><p>检查会话、目标窗口、指令版本、观察版本与确认。冲突即暂停。</p></div></li>
+        <li><b>04</b><div><strong>提交后回读</strong><p>核实效果后才标完成。结果不明时停下，避免重复操作。</p></div></li>
+      </ol>
+    </div>
+    <div class="sheet planCard">
+      <span class="eyebrow">技术边界</span>
+      <div class="constraint"><h2>先接 DSH 的受控工具</h2><p>使用当前会话实际声明的桌面工具。窗口预览、应用授权、模型视觉输入是三件独立的事。</p></div>
+      <div class="constraint"><h2>中断单独处理</h2><p>不等模型返回就作废旧指令。接管后需要用户恢复。监听动作准备事件只能做提示。</p></div>
+      <div class="constraint"><h2>插件可独立卸载</h2><p>停用时停止调度、释放输入和标注。Handoff 只接收用户选择的结果摘要，项目记忆默认不收集桌面内容。</p></div>
+      <button class="btn primary" data-return>返回演练，试一次接管</button>
+    </div>
+  </div>
+</section>
+<div id="escapeNotice" role="status" hidden>再按一次 Esc 停止</div>
+</main>
+<script id="rehearsal">
+// Deterministic local rehearsal. No model, input device, file or network capability.
+function createRehearsal() {
+  let nextRun = 0
+  let s
+  const terminal = new Set(['idle', 'done', 'stopped', 'uncertain'])
+  function log(kind, message) {
+    s.log.push({ kind, message, revision: s.revision, snapshot: s.snapshot })
+  }
+  function reset() {
+    s = { run: ++nextRun, revision: 0, snapshot: 0, epoch: 0, phase: 'idle', mode: 'edit',
+      draftOnly: false, chart: 'line', dispatched: false, verified: false, pausedBy: '', log: [] }
+    log('ready', '仅使用虚构的周报窗口')
+  }
+  function enter(phase) { s.phase = phase; s.epoch++ }
+  function read() { return { ...s, log: s.log.map(entry => ({ ...entry })) } }
+  function token() { return [s.run, s.revision, s.snapshot, s.epoch].join('/') }
+  function act(event, captured) {
+    if (event === 'reset') { reset(); return true }
+    if (event === 'stop' && !terminal.has(s.phase)) {
+      s.revision++
+      enter(s.dispatched ? 'uncertain' : 'stopped')
+      log('block', s.dispatched ? '已提交，结果待核对。禁止重发' : '取消余下动作，释放控制')
+      return true
+    }
+    if (captured !== token()) return false
+    if (s.phase === 'idle' && ['guide','start'].includes(event)) {
+      s.mode = event === 'start' ? 'edit' : 'guide'
+      s.revision++
+      s.snapshot++
+      enter('target')
+      log('read', '读取指定窗口，定位图表类型')
+      return true
+    }
+    if (terminal.has(s.phase)) return false
+    if (event === 'takeover' || event === 'window') {
+      if (s.phase === 'paused') return false
+      s.pausedBy = event
+      s.revision++
+      s.snapshot++
+      enter(s.dispatched ? 'uncertain' : 'paused')
+      log('block', s.dispatched ? '动作已提交，交由用户核对' :
+        event === 'window' ? '目标窗口变化，旧确认作废' : '已交还控制，旧动作作废')
+      return true
+    }
+    if (s.phase === 'paused') {
+      if (event !== 'resume') return false
+      s.snapshot++
+      enter(s.mode === 'guide' || s.chart === 'line' ? 'target' : s.draftOnly ? 'draft' : 'hold')
+      log('read', '用户重新指定原窗口，再次观察')
+      return true
+    }
+    if (event === 'redirect' && !s.draftOnly && !s.dispatched && s.mode === 'edit') {
+      s.revision++
+      s.snapshot++
+      s.draftOnly = true
+      enter(s.chart === 'line' ? 'target' : 'draft')
+      log('block', '改口生效，撤下发送计划与确认')
+      return true
+    }
+    if (s.phase === 'target' && event === 'next') {
+      if (s.mode === 'guide') {
+        enter('done')
+        log('read', '只标出位置，未修改周报')
+      } else {
+        s.chart = 'bar'
+        s.snapshot++
+        enter(s.draftOnly ? 'draft' : 'hold')
+        log('edit', '改为柱状图，回读确认图表类型')
+      }
+      return true
+    }
+    if (s.phase === 'hold' && event === 'review') {
+      enter('review')
+      log('ask', '等待用户核对接收方与内容')
+      return true
+    }
+    if (s.phase === 'review' && event === 'confirm' && !s.draftOnly && !s.dispatched) {
+      s.dispatched = true
+      enter('verify')
+      log('edit', '模拟提交一次，等待结果')
+      return true
+    }
+    if (s.phase === 'verify' && event === 'next') {
+      s.snapshot++
+      s.verified = true
+      enter('done')
+      log('read', '已读到模拟回执，确认发送结果')
+      return true
+    }
+    if (s.phase === 'draft' && event === 'next') {
+      s.snapshot++
+      enter('done')
+      log('read', '核对柱状图，保留本地草稿')
+      return true
+    }
+    return false
+  }
+  reset()
+  return { read, token, act }
+}
+</script>
+<script>
+const $ = id => document.getElementById(id)
+const flow = createRehearsal()
+const labels = {ready:'就绪',read:'观察',edit:'操作',block:'中断',ask:'确认'}
+let expanded = false
+let lastEsc
+let escTimer
+let currentTab = 'lab'
+
+function plot(kind) {
+  const values = [106,196,143,238,162,204,235]
+  const days = ['周一','周二','周三','周四','周五','周六','周日']
+  const w = Math.max(220,$('plot').clientWidth)
+  const h = Math.max(116,$('plot').clientHeight)
+  const stride = (w - 31)/7
+  const x = i => 31 + stride*(i+.5)
+  const y = v => (1 - v/300)*(h-32)+9
+  const marks = values.map((v,i)=>x(i)+','+y(v)).join(' ')
+  const bar = Math.min(stride*.54,41)
+  const grid = [0,100,200,300].map(v=>
+    '<line x1="31" x2="'+w+'" y1="'+y(v)+'" y2="'+y(v)+'" stroke="#e7edf0" stroke-dasharray="'+(v===0?'0':'4 4')+'"/>'+
+    '<text x="0" y="'+(y(v)+3.5)+'">'+v+'</text>').join('')
+  const dates = days.map((d,i)=>'<text x="'+x(i)+'" y="'+(h-3)+'" text-anchor="middle">'+d+'</text>').join('')
+  const fill = '<defs><linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8f9df1" stop-opacity=".36"/><stop offset="1" stop-color="#bac4fc" stop-opacity=".06"/></linearGradient></defs>'
+  const series = kind==='bar' ? values.map((v,i)=>
+    '<rect x="'+(x(i)-bar/2)+'" width="'+bar+'" y="'+y(v)+'" height="'+(y(0)-y(v))+'" rx="4" fill="'+(i===3?'#4056c4':'#7789e8')+'"><title>'+days[i]+' '+v+'</title></rect>').join('') :
+    '<polygon fill="url(#fill)" points="'+x(0)+','+y(0)+' '+marks+' '+x(6)+','+y(0)+'"/>'+
+    '<polyline points="'+marks+'" stroke="#586ed6" stroke-width="2.6" stroke-linejoin="round" fill="none"/>'+
+    values.map((v,i)=>'<circle cx="'+x(i)+'" cy="'+y(v)+'" r="4.1" fill="white" stroke="#536adb" stroke-width="2"><title>'+days[i]+' '+v+'</title></circle>').join('')
+  $('plot').innerHTML='<svg viewBox="0 0 '+w+' '+h+'" fill="#697981" font-size="11">'+fill+grid+dates+series+'</svg>'
+  $('plot').setAttribute('aria-label',(kind==='bar'?'柱状图':'折线图')+'，周一到周日分别为 '+values.join('、'))
+}
+
+function annotate(target, message) {
+  const bubble = $('overlay')
+  for(const id of ['chartBtn','sendBtn']) $(id).classList.toggle('pointed',id===target)
+  bubble.parentElement.dataset.tip=target || ''
+  bubble.hidden = !target
+  if (!target) return
+  $('overlayText').textContent=message
+  const frame=bubble.parentElement.getBoundingClientRect()
+  const rect=$(target).getBoundingClientRect()
+  const anchor=rect.left-frame.left+rect.width*.62
+  const center=Math.min(Math.max(9,anchor-bubble.offsetWidth/2),frame.width-bubble.offsetWidth-10)
+  bubble.style.left=center+'px'
+  const bottomEdge = document.querySelector('.report h2').getBoundingClientRect().top - frame.top
+  bubble.style.top=Math.min(rect.bottom-frame.top+(frame.width<480?18:23),bottomEdge-bubble.offsetHeight-4)+'px'
+  bubble.style.setProperty('--at',Math.min(bubble.offsetWidth-22,anchor-center)+'px')
+}
+
+function showDesk(s) {
+  $('scope').textContent=s.phase==='paused'?'控制已交还':s.phase==='uncertain'?'待人工核对':s.mode==='guide'?'仅标注 · 只读':'仅此文档'
+  $('chartType').textContent=s.chart==='line'?'折线图':'柱状图'
+  $('fileState').textContent=s.verified?'已模拟发送':s.dispatched?'提交待核对':'本地草稿'
+  $('sendText').textContent=s.verified?'已模拟发送':s.dispatched?'回执待核对':'发送给运营组'
+  $('inputTag').textContent=s.draftOnly?'用户改口':s.mode==='guide'?'标注请求':'示例指令'
+  $('voiceLine').textContent=s.draftOnly?'先别发，改好图就留成草稿。':s.mode==='guide'?'只告诉我图表类型在哪里。':'把周报改成柱状图，再发给运营组。'
+  plot(s.chart)
+  if (s.phase==='target') annotate('chartBtn',s.mode==='guide'?'从这里切换图表类型':'下一步 · 切换为柱状图')
+  else if (s.phase==='hold' || s.phase==='review') annotate('sendBtn',s.phase==='review'?'等你明确确认':'尚未发送，可随时改口')
+  else annotate(null)
+}
+
+function act(op, ticket) {
+  if (!flow.act(op,ticket)) return
+  expanded=false
+  if (op==='reset' || op==='stop') {
+    clearTimeout(escTimer)
+    lastEsc=undefined
+    $('escapeNotice').hidden=true
+  }
+  render()
+}
+
+function render() {
+  const s=flow.read()
+  const ticket=flow.token()
+  const phase=s.phase
+  const locked=['idle','stopped','done','uncertain'].includes(phase)
+  const buttons=[]
+  const add=(label,op,cls='')=>buttons.push({label,op,cls})
+  const redirect=()=>add('改口 · 先别发，留成草稿','redirect','primary')
+  let tag,num,title,desc,tone=''
+  switch(phase) {
+    case 'idle':
+      tag='待开始';num='01 / 选择方式';title='先选择操作范围'
+      desc='可以让助手在模拟周报里改图，也可以只让它标出控件。每一步都由你推进。'
+      add('开始协助编辑','start','primary')
+      add('只标注位置','guide')
+      break
+    case 'target':
+      tag='已定位';num='02 / 观察窗口';title=s.mode==='guide'?'这里可以更换图表':'找到当前图表'
+      desc=s.mode==='guide'?'看图表工具栏上的标记。你可以自行更换图表。助手没有更改文档，也不会发送。':s.draftOnly?'已取消发送。接下来只更改图表类型，并核对本地草稿。':'目标是本周新增订阅。先切换为柱状图并重新读取结果，发送仍需单独确认。'
+      add(s.mode==='guide'?'清除标注，结束指导':'切换为柱状图','next','primary')
+      if (s.mode==='edit'&&!s.draftOnly) add('改口 · 先别发，留成草稿','redirect')
+      break
+    case 'hold':
+      tag='等待指令';num='03 / 重新判断';title='图改好了，还没发送'
+      desc='周报仍是草稿。你可以在这里改口，旧计划中的发送动作会失效。'
+      redirect()
+      add('按原计划 · 先核对内容','review')
+      break
+    case 'review':
+      tag='待确认';tone='hold';num='04 / 提交前确认';title='确认发给运营组？'
+      desc='接收方为运营组，内容为本周新增订阅柱状图，共 1,284 人。仅模拟提交一次，不会向外发送。'
+      add('确认模拟发送','confirm','caution')
+      add('改口 · 先别发，留成草稿','redirect')
+      break
+    case 'draft':
+      tag='已改向';num='04 / 旧指令已失效';title='已撤下发送计划'
+      desc='保留已经改好的柱状图。即使旧确认随后到达，它也不能再让周报发出。'
+      add('核对本地草稿','next','primary')
+      break
+    case 'verify':
+      tag='核对中';num='05 / 等待回执';title='已提交，还不能报完成'
+      desc='模拟请求已发出。现在点停止可以阻止后续动作，但无法撤回已经发出的请求。'
+      add('读取模拟回执','next','primary')
+      break
+    case 'paused':
+      tag='暂停';tone='hold';num='PAUSE / 控制已交还'
+      title=s.pausedBy==='window'?'窗口变化，原确认作废':'已让出控制权'
+      desc='助手不会自行恢复。重新指定原窗口后会重新观察，先前的确认不会继续有效。'
+      add('重新选择原窗口并继续','resume','primary')
+      add('结束本次操作','stop')
+      break
+    case 'uncertain':
+      tag='结果未知';tone='halt';num='STOP / 禁止重试';title='请人工核对发送记录'
+      desc='提交后发生中断，尚未看到成功或失败回执。后续动作已停，不会自动重发。'
+      add('新建一份模拟周报','reset','primary')
+      break
+    case 'stopped':
+      tag='已停止';tone='halt';num='STOP / 已失效';title='剩余动作已取消'
+      desc=s.chart==='bar'?'柱状图改动保留，没有提交发送。重新演练会使用另一份模拟周报。':'已经移除标注。没有提交编辑或发送。'
+      add('重新演练','reset','primary')
+      break
+    case 'done':
+      tag='已核对';num='DONE / 结束'
+      title=s.mode==='guide'?'指导结束，文档未变':s.verified?'已核对模拟回执':'已保留草稿，未发送'
+      desc=s.mode==='guide'?'本次只标出了图表类型。没有改图，未提交发送。':s.verified?'本页收到一次模拟成功回执。没有连接任何外部服务。':'最新指令生效。核对结果为柱状图、本地草稿、零次发送。'
+      add('再试另一条路径','reset','primary')
+  }
+  $('pill').textContent=tag
+  $('pill').dataset.tone=tone
+  $('phaseNum').textContent=num
+  $('stateTitle').textContent=title
+  $('stateDesc').textContent=desc
+  $('actions').replaceChildren(...buttons.map(({label,op,cls})=>{
+    const button=document.createElement('button')
+    button.className='btn '+cls
+    button.textContent=label
+    button.dataset.op=op
+    button.onclick=()=>act(op,ticket)
+    return button
+  }))
+  $('stop').disabled=locked
+  $('takeover').disabled=$('windowChange').disabled=locked||phase==='paused'
+  $('version').textContent='指令 '+s.revision+' · 观察 '+s.snapshot
+  $('history').replaceChildren(...s.log.slice(expanded?0:-3).map(row=>{
+    const li=document.createElement('li')
+    const b=document.createElement('b')
+    b.textContent=labels[row.kind]
+    li.dataset.kind=row.kind
+    li.append(b,document.createTextNode(row.message))
+    return li
+  }))
+  $('allEvents').hidden=s.log.length<=3
+  $('allEvents').textContent=expanded?'收起记录':'查看全部 '+s.log.length+' 条记录'
+  $('lab').dataset.phase=phase
+  showDesk(s)
+}
+function switchTab(view) {
+  currentTab=view
+  for (const tab of ['lab','how','plan']) $(tab).hidden=tab!==view
+  for (const b of document.querySelectorAll('[data-view]')) b.setAttribute('aria-pressed',String(b.dataset.view===view))
+  if (view==='lab') render()
+  window.scrollTo(0,0)
+}
+for(const b of document.querySelectorAll('[data-view]')) b.onclick=()=>switchTab(b.dataset.view)
+document.querySelector('[data-return]').onclick=()=>switchTab('lab')
+$('allEvents').onclick=()=>{ expanded=!expanded;render() }
+for(const [id,op] of [['takeover','takeover'],['windowChange','window'],['stop','stop'],['reset','reset']]) {
+  $(id).onclick=()=>act(op,flow.token())
+}
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||e.repeat||currentTab!=='lab'||$('stop').disabled) return
+  const now=performance.now()
+  clearTimeout(escTimer)
+  if(lastEsc!==undefined && now-lastEsc<=1000) {
+    $('escapeNotice').hidden=true
+    lastEsc=undefined
+    act('stop')
+  } else {
+    lastEsc=now
+    $('escapeNotice').hidden=false
+    escTimer=setTimeout(()=>{lastEsc=undefined;$('escapeNotice').hidden=true},1000)
+  }
+})
+new ResizeObserver(()=>{if (currentTab==='lab') showDesk(flow.read())}).observe($('plot'))
+render()
+</script>
+</body>
+</html>

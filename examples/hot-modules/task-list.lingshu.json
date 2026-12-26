@@ -1,0 +1,37 @@
+{
+  "format": "lingshu-module/v1",
+  "kind": "portable",
+  "id": "task-list",
+  "title": "任务清单",
+  "version": "1.0.0",
+  "author": "灵枢",
+  "description": "把多行文字整理成 Markdown 任务清单，合并重复项并保留勾选状态。",
+  "form": {
+    "fields": [
+      {
+        "name": "input",
+        "label": "任务内容",
+        "type": "textarea",
+        "placeholder": "每行一项，可以粘贴已有的 Markdown 清单",
+        "required": true
+      },
+      {
+        "name": "style",
+        "label": "输出格式",
+        "type": "select",
+        "choices": [
+          "任务清单",
+          "待办优先",
+          "仅未完成"
+        ]
+      }
+    ],
+    "action": "整理清单"
+  },
+  "tool": true,
+  "skill": {
+    "description": "把零散的任务记录整理成可核对的 Markdown 清单，并保留已有完成标记。",
+    "content": "只处理用户明确给出的任务文本。将每项整理为单独一行，保留已有的 [x] 或 [ ] 标记。可使用 lingshu_task_list 工具去重，按需选择输出格式。PTC 会话中通过 run_code 调用并用 inspect 查看结果。重复任务的完成标记有冲突时，提醒用户核对。清单只是一份整理结果，不能证明验收已通过。"
+  },
+  "program": "({ input, style }) => {\n  const tasks = new Map()\n  for (const line of input.split(/\\r?\\n/)) {\n    const value = line.trim().replace(/^(?:[-+*]|\\d+[.)、])\\s+/, '')\n    const done = /^\\[[xX]\\]\\s+/.test(value)\n    const name = value.replace(/^\\[[ xX]\\]\\s+/, '').trim()\n    if (name) tasks.set(name, done || !!tasks.get(name))\n  }\n  const rows = Array.from(tasks)\n  if (style === '待办优先') rows.sort((a, b) => Number(a[1]) - Number(b[1]))\n  return rows.filter(([, done]) => style !== '仅未完成' || !done)\n    .map(([name, done]) => (done ? '- [x] ' : '- [ ] ') + name).join('\\n') || '没有待列出的任务。'\n}"
+}

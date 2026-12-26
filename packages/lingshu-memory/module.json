@@ -1,0 +1,13 @@
+{
+  "format": "lingshu-module/v1",
+  "kind": "native",
+  "id": "memory",
+  "version": "1.0.0",
+  "author": "灵枢",
+  "title": "项目记忆",
+  "description": "在主会话查证历史约定，查看最近一次检索结果并按需打开 LLMnotBook。",
+  "inject": [
+    "agents",
+    "tools"
+  ]
+}

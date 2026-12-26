@@ -11,14 +11,21 @@ await mkdir(outDir, { recursive: true })
 
 const hostExternal = [
   '@deepseek-ai/*',
+  '@jitl/*',
+  'quickjs-emscripten-core',
   'zod',
   'node:*',
 ]
 
-// 1. Always build shared protocol module
+// Build the generic host entry points without scanning any module sources.
 await build({
-  entryPoints: [resolve(rootDir, 'src/protocol.ts')],
-  outfile: resolve(outDir, 'protocol.js'),
+  entryPoints: {
+    entry: resolve(rootDir, 'src/entry.ts'),
+    hooks: resolve(rootDir, 'src/kernel/hook-gateway.ts'),
+    platform: resolve(rootDir, 'src/platform/host.ts'),
+    'module-worker': resolve(rootDir, 'src/platform/module-worker.ts'),
+  },
+  outdir: outDir,
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -28,7 +35,7 @@ await build({
   external: hostExternal,
 })
 
-// 2. Build Host Cordis plugin entry when present
+// Build the core host.
 const hostEntry = resolve(rootDir, 'src/index.ts')
 if (existsSync(hostEntry)) {
   await build({
@@ -47,13 +54,7 @@ if (existsSync(hostEntry)) {
 // 3. Build Browser lazy-CJS client bundle wrapped for window.__ModuleLoader__.load
 const clientEntry = resolve(rootDir, 'src/client.tsx')
 if (existsSync(clientEntry)) {
-  // Deterministic modular CSS concatenation (`#70`): tokens -> base -> hive -> surfaces
-  const cssFiles = [
-    'src/ui/tokens.css',
-    'src/style.css',
-    'src/ui/hive.css',
-    'src/ui/surfaces.css',
-  ]
+  const cssFiles = ['src/platform/center.css']
   const cssParts = []
   for (const rel of cssFiles) {
     const abs = resolve(rootDir, rel)
@@ -83,7 +84,6 @@ if (existsSync(clientEntry)) {
       'react-dom',
       'react/jsx-runtime',
       '@deepseek-ai/cordis',
-      '@deepseek-ai/dsh-client-store',
       '@deepseek-ai/dsh-client-ui-slots/client',
       '@deepseek-ai/dsh-client-ui-primitives/client',
       '@deepseek-ai/dsh-client-ui-dockkit/client',

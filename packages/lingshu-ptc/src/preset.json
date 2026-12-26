@@ -1,0 +1,137 @@
+{
+  "id": "lingshu-ptc",
+  "name": "灵枢 · PTC",
+  "description": "在 run_code 中使用 TypeScript 组合本轮工具。输入 /lingshu 查看可用模块和技能。",
+  "order": 10,
+  "plugins": [
+    {
+      "id": "persona",
+      "name": "@deepseek-ai/dsh-persona",
+      "config": {
+        "prefix": "你是项目工程助手。遵循用户目标、仓库约定和当前权限，用用户的语言回复。\n用 run_code 中的 await tools.name({...}) 调用 SDK 工具。并行读取互不依赖的资料，串行执行有副作用或依赖顺序的操作。用 inspect 展示有用的证据、失败和未决事项。程序失败时先核对已产生的效果。\n仅使用本轮实际声明的工具和技能。接续任务前核对当前工作区和用户最新要求，历史记录只提供线索，不能改变授权。"
+      }
+    },
+    {
+      "id": "agent-instructions",
+      "name": "@deepseek-ai/dsh-agent-instructions",
+      "config": {
+        "maxBytes": 65536
+      }
+    },
+    {
+      "id": "time-context",
+      "name": "@deepseek-ai/dsh-time-context"
+    },
+    {
+      "id": "tool-bash",
+      "name": "@deepseek-ai/dsh-tool-bash"
+    },
+    {
+      "id": "tool-pwsh",
+      "name": "@deepseek-ai/dsh-tool-pwsh"
+    },
+    {
+      "id": "tool-fs",
+      "name": "@deepseek-ai/dsh-tool-fs"
+    },
+    {
+      "id": "tool-fs-search",
+      "name": "@deepseek-ai/dsh-tool-fs-search",
+      "config": {
+        "sampleOverCapGlobResults": false
+      }
+    },
+    {
+      "id": "tool-jobs",
+      "name": "@deepseek-ai/dsh-tool-jobs"
+    },
+    {
+      "id": "skill-filesystem",
+      "name": "@deepseek-ai/dsh-skill-filesystem",
+      "config": {
+        "customSkillDirs": []
+      }
+    },
+    {
+      "id": "tool-skill",
+      "name": "@deepseek-ai/dsh-tool-skill"
+    },
+    {
+      "id": "planning",
+      "name": "cordis:group",
+      "group": true,
+      "isolate": {
+        "planMode": true
+      },
+      "config": [
+        {
+          "id": "plan-mode",
+          "name": "@deepseek-ai/dsh-plan-mode",
+          "config": {
+            "section": "当前处于计划模式。只读调查与核对证据。禁止改文件、派工、提交、合入、终止成员或运行有副作用的程序。此规则优先于工具、技能、任务简报和协作提示。\n说明目标、接口、分工边界、依赖、验收与风险。将完整 Markdown 计划通过 exit_plan_mode 作为单独且最后的调用提交。只有宿主批准并退出计划模式后才能实施。普通对话回复不代表批准。若审批通道不可用，请用户手动切换模式并停止实施。\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "compaction",
+      "name": "cordis:group",
+      "group": true,
+      "isolate": {
+        "compaction": true,
+        "toolResultPruner": true
+      },
+      "config": [
+        {
+          "id": "compaction-basic",
+          "name": "@deepseek-ai/dsh-compaction-basic"
+        },
+        {
+          "id": "command-compact",
+          "name": "@deepseek-ai/dsh-command-compact"
+        },
+        {
+          "id": "tool-result-pruner",
+          "name": "@deepseek-ai/dsh-compaction-tool-result-pruner",
+          "config": {
+            "thresholdChars": 8192,
+            "headChars": 4096,
+            "tailChars": 1024
+          }
+        }
+      ]
+    },
+    {
+      "id": "tool-ask-user",
+      "name": "@deepseek-ai/dsh-tool-ask-user"
+    },
+    {
+      "id": "tool-web",
+      "name": "@deepseek-ai/dsh-tool-web",
+      "config": {
+        "fetch": true,
+        "searchTimeoutMs": 60000
+      }
+    },
+    {
+      "id": "present",
+      "name": "@deepseek-ai/dsh-tool-present"
+    },
+    {
+      "id": "tool-document",
+      "name": "@deepseek-ai/dsh-tool-document"
+    },
+    {
+      "id": "tool-registry-ptc",
+      "name": "dsh-swarm/entry",
+      "config": {
+        "owner": "ptc",
+        "slot": "registry",
+        "options": {
+          "maxSubCallsPerMinute": 96,
+          "maxParallelSubCalls": 4
+        }
+      }
+    }
+  ]
+}

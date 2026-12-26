@@ -1,5 +1,7 @@
 # `LLMnotBook@0.6.0` 共存实证与 Token / 成本效率基准报告（`dsh-swarm`）
 
+> **历史版本说明** 下文保留早期 Handoff 的设计与测试背景。当前插件已将协作与项目记忆拆分。功能配置和开发见[扩展指南](features.zh.md)，LLMnotBook 的直接调用、授权和人工收录流程见[项目记忆](project-memory.zh.md)。
+
 > **测试套件：** [llmnotbook-compat.test.ts](../packages/dsh-swarm/test/llmnotbook-compat.test.ts)（`12/12 PASS`，Win `7.48s` / WSL2 ext4 `0.89s`，`tsc --noEmit` 零错误）
 > **运行环境：** 隔离 Windows Node `v24.24.0`（`env/win/node/node.exe`），临时 `os.tmpdir()` 工作区并在 `finally` 中清理 — 零触碰 `env/win/sandbox-home` 与宿主 `~/.dsh`。
 > **英文对照版：** [benchmark-and-llmnotbook-compat.md](./benchmark-and-llmnotbook-compat.md)

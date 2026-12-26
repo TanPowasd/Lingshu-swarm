@@ -1,5 +1,7 @@
 # Architectural Advisory: Evaluating the 4-Pillar Core (`Git Tree` + `Wakeup` + `Public Board` + `LLMnotBook`)
 
+> **Historical baseline** This document covers an earlier Handoff design. Collaboration and project memory now run independently. See the [feature guide](features.md) for current development and configuration, and [project memory](project-memory.md) for direct recall, grants and manual review.
+
 > **Document Role:** Candid English Design Advisory (`docs/four-pillar-advisory.md`, concise, zero bloat).
 > Companion 1:1 Simplified Chinese mirror (`docs/four-pillar-advisory.zh.md`) maintained by `@env-win` after verification.
 >

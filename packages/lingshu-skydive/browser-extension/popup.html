@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>灵枢 Skydive</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header><svg viewBox="0 0 28 28" width="28" height="28" fill="none" aria-hidden="true"><rect rx="8" width="28" height="28" fill="#08756b"/>
+    <path d="M6 8h16l-8 13-2-6-6-7zm6 7 10-7" stroke="white" stroke-width="1.6" stroke-linejoin="round"/></svg><strong>Skydive</strong><span>单页协作</span></header>
+  <form id="pair" hidden>
+    <p>从本机灵枢功能中心获取连接码。只在你准备操作的网页中配对。</p>
+    <label for="code">一次性连接码</label>
+    <input id="code" name="code" placeholder="SKY1.…" spellcheck="false" autocomplete="off" required maxlength="90">
+    <p class="caution">允许该宿主读取本页普通控件名称、选项和值，并在此页退到后台后点击、滚动和输入。请勿授权银行、密码或私密页面。</p>
+    <button id="link" type="submit">只允许当前标签页</button>
+  </form>
+  <section id="active" hidden>
+    <p>正在协作的站点</p>
+    <strong id="site"></strong>
+    <p>请手动切回灵枢。目标页在前台时不会执行操作，跨站后需要重新配对。</p>
+    <button id="leave" type="button">断开此页</button>
+  </section>
+  <output id="message" role="status"></output>
+  <script src="popup.js"></script>
+</body>
+</html>

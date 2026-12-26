@@ -1,0 +1,10 @@
+{
+  "name": "lingshu-memory",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node pack.mjs",
+    "export:skill": "node scripts/export-skill.mjs"
+  }
+}

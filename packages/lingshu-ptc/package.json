@@ -1,0 +1,10 @@
+{
+  "name": "lingshu-ptc",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "lingshu": { "releaseFiles": { "headless-ptc.patch.yml": "headless-ptc.patch.yml" } },
+  "scripts": {
+    "build": "node pack.mjs"
+  }
+}

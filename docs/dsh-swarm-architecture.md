@@ -1,5 +1,7 @@
 # `dsh-swarm` Architecture Specification
 
+> **Historical baseline** This document covers an earlier Handoff design. Collaboration and project memory now run independently. See the [feature guide](features.md) for current development and configuration, and [project memory](project-memory.md) for direct recall, grants and manual review.
+
 > **Document Role:** Canonical English Architecture Specification (`docs/dsh-swarm-architecture.md`).
 > A 1:1 Simplified Chinese mirror ([`docs/dsh-swarm-architecture.zh.md`](dsh-swarm-architecture.zh.md)) is maintained alongside this document by `@env-win` after architectural verification. All user-facing UI labels, slash-command outputs, and CLI messages specified herein are **Simplified Chinese first** (`zh-CN` default, `en-US` fallback).
 >

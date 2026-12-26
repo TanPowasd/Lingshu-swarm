@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "灵枢 Skydive · 单页协作",
+  "version": "1.1.0",
+  "description": "仅在你主动配对的单个后台标签页中处理普通网页控件。建议使用独立的工作标签页。",
+  "minimum_chrome_version": "120",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_title": "灵枢 Skydive", "default_popup": "popup.html" }
+}

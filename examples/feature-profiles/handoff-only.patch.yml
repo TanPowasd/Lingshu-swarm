@@ -1,0 +1,6 @@
+# Example overlay for a profile that already has dsh-swarm.
+- id: dsh-swarm
+  config:
+    features:
+      handoff: true
+      memory: false

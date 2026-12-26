@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts", "test/**/*.tsx", "../../integration/**/*.ts",
+    "../lingshu-*/*.ts", "../lingshu-*/*.tsx", "../lingshu-*/src/**/*.ts", "../lingshu-*/src/**/*.tsx",
+    "../lingshu-*/test/**/*.ts", "../lingshu-*/test/**/*.tsx"]
+}

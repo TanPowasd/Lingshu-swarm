@@ -1,5 +1,7 @@
 # `dsh-swarm` 架构规范
 
+> **历史版本说明** 下文保留早期 Handoff 的设计与测试背景。当前插件已将协作与项目记忆拆分。功能配置和开发见[扩展指南](features.zh.md)，LLMnotBook 的直接调用、授权和人工收录流程见[项目记忆](project-memory.zh.md)。
+
 > **文档定位：** `dsh-swarm` 中文架构镜像规范（`docs/dsh-swarm-architecture.zh.md`），与英文权威版 [`docs/dsh-swarm-architecture.md`](dsh-swarm-architecture.md) 保持 1:1 对齐。本文档所定义的所有面向用户的 UI 文案、斜杠命令输出及 CLI 信息均以**简体中文优先**（默认 `zh-CN`，英文 `en-US` 作为回退）。
 >
 > **目标运行时：** `@deepseek-ai/dsh@0.3.0-rc.4`（`@deepseek-ai/cordis@~4.2.1`，Node.js 按 `dsh/package.json` 要求为 `^24.22.3 || >=26.13.1`，已在 Windows 11 + WSL2 Ubuntu 的 `v24.24.0` 上验证）。

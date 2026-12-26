@@ -1,0 +1,20 @@
+{
+  "name": "lingshu-skydive",
+  "version": "1.1.0",
+  "type": "module",
+  "private": true,
+  "lingshu": {
+    "releaseFiles": {
+      "SKYDIVE.zh.md": "README.zh.md",
+      "SKYDIVE.md": "README.md",
+      "skydive-windows.mjs": "scripts/windows-access.mjs",
+      "browser-extension/manifest.json": "browser-extension/manifest.json",
+      "browser-extension/popup.html": "browser-extension/popup.html",
+      "browser-extension/popup.css": "browser-extension/popup.css",
+      "browser-extension/popup.js": "browser-extension/popup.js",
+      "browser-extension/worker.js": "browser-extension/worker.js",
+      "browser-extension/controls.js": "browser-extension/controls.js"
+    }
+  },
+  "scripts": { "build": "node pack.mjs" }
+}

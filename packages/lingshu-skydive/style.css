@@ -1,0 +1,124 @@
+.ls-sky {
+  --sky-ink: light-dark(#076a63, #70dbc6);
+  --sky-wash: color-mix(in srgb, var(--sky-ink) 8%, transparent);
+  --sky-line: color-mix(in srgb, var(--sky-ink) 30%, var(--sw-card-border));
+  display: grid; align-content: start; min-width: 0; gap: 10px; color: var(--sw-fg); font: 13px/1.55 var(--sw-font-sans);
+  overflow-wrap: anywhere; container-type: inline-size;
+}
+.ls-sky *, .ls-sky *::before, .ls-sky *::after { box-sizing: border-box; min-width: 0 }
+.ls-sky :is(p,ol,figure) { margin: 0; padding: 0 }
+.ls-sky :is(p,label,summary) { font-size: 13px; color: var(--sw-fg-2); line-height: 1.6 }
+.ls-sky :is(strong,summary) { font-weight: 600 }
+.ls-sky small { color: var(--sw-fg-2); font-size: 12px }
+.ls-sky button, .ls-sky input, .ls-sky select, .ls-sky textarea {
+  font: inherit; color: inherit; background-color: var(--sw-bg-card); border: 1px solid var(--sw-card-border);
+  border-radius: var(--sw-radius-sm); padding: 7px 9px; line-height: 1.45; margin: 0; max-width: 100%;
+}
+.ls-sky button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-weight: 500; cursor: pointer;
+  background-color: var(--sw-bg-card); transition: background .14s, border-color .14s; text-align: center;
+}
+.ls-sky button:hover:enabled { background-color: var(--sw-bg-card-hover); border-color: var(--sky-line) }
+.ls-sky button:disabled { cursor: default; opacity: .48 }
+.ls-sky :focus-visible { outline: 2px solid var(--sky-ink); outline-offset: 2px }
+.ls-sky :is(input:not([type=checkbox]),select,textarea) { width: 100%; color: var(--sw-fg); background-color: var(--sw-field); font-weight: 400; }
+.ls-sky select option { color: var(--sw-fg); background: var(--sw-bg-card) }
+.ls-sky textarea { resize: vertical; min-height: 66px; max-height: 320px; line-height: 1.65 }
+.ls-sky label { display: grid; gap: 5px }
+.ls-sky label small { font-weight: 400 }
+.ls-sky button.sky-primary { color: white; background: #09756b; border-color: transparent; padding-block: 9px }
+.ls-sky button.sky-primary:hover:enabled { background: #085e58 }
+.ls-sky button.sky-danger { color: var(--sw-danger); background: var(--sw-danger-soft); border-color: transparent }
+.ls-sky button.sky-example { color: var(--sky-ink); font-size: 12px; padding: 3px 7px; justify-self: start }
+.ls-sky .sky-block, .ls-sky .sky-feedback {
+  display: grid; gap: 11px; padding: 13px; border: 1px solid var(--sw-card-border); border-radius: var(--sw-radius-md);
+  background: var(--sw-bg-card);
+}
+.ls-sky .sky-block > .sky-row > strong { font-size: 14px }
+.ls-sky .sky-desk { display: grid; gap: 10px; align-items: start }
+.ls-sky .sky-zoom { display: none }
+@container (min-width: 554px) {
+  .ls-sky .sky-desk[data-connected=true] {
+    grid-template-columns: minmax(0,1.15fr) minmax(246px,1fr);
+    grid-template-areas: "preview command" "receipt command";
+    grid-template-rows: auto 1fr;
+  }
+  .ls-sky .sky-desk[data-connected=true] .sky-preview { grid-area: preview }
+  .ls-sky .sky-desk[data-connected=true] .sky-command { grid-area: command }
+  .ls-sky .sky-desk[data-connected=true] .sky-feedback { grid-area: receipt }
+  .ls-sky .sky-desk:has(.sky-preview[data-large=true]) {
+    grid-template-areas: "preview preview" "receipt command";
+  }
+  .ls-sky .sky-zoom { display: inline-flex }
+}
+.ls-sky .sky-row, .ls-sky .sky-bar, .ls-sky .sky-receipts li, .ls-sky .sky-actions, .ls-sky .sky-timing {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap
+}
+.ls-sky .sky-title { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; flex: 1 }
+.ls-sky .sky-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px }
+.ls-sky .sky-grid button { justify-content: flex-start; padding: 11px 9px; text-align: left }
+.ls-sky .sky-grid button[aria-pressed=true], .ls-sky .sky-fields [data-selected=true] {
+  border-color: var(--sky-ink); background: var(--sky-wash); color: var(--sky-ink)
+}
+.ls-sky .sky-grid svg { flex-shrink: 0 }
+.ls-sky .sky-badge { color: var(--sky-ink); background: var(--sky-wash); padding: 2px 7px; border-radius: 20px; font-size: 12px }
+.ls-sky .sky-bar {
+  position: sticky; top: 0; z-index: 2; padding: 6px 9px 6px 12px; background: var(--sw-bg-card);
+  border-radius: var(--sw-radius-md); border: 1px solid var(--sw-card-border); box-shadow: 0 3px 8px #00000008
+}
+.ls-sky .sky-bar span { display: flex; align-items: center; gap: 6px; font-weight: 600 }
+.ls-sky .sky-bar i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--sw-fg-muted) }
+.ls-sky .sky-bar [data-active=true] i { background: var(--sky-ink); box-shadow: 0 0 0 4px var(--sky-wash) }
+.ls-sky .sky-actions { justify-content: flex-start }
+.ls-sky .sky-actions button { padding: 5px 9px; font-size: 12px }
+.ls-sky .sky-image,.ls-sky .sky-placeholder,.ls-sky .sky-map { display: block; width: 100%; aspect-ratio: 960/684;
+  background: var(--sw-bg-subtle); border-radius: 9px; object-fit: contain }
+.ls-sky .sky-map { position: relative; overflow: hidden; border: 1px solid var(--sw-card-border) }
+.ls-sky .sky-map .sky-zone { padding: 0; position: absolute; border: 1px solid var(--sw-card-border); background: var(--sw-fill); border-radius: 3px; min-height: 0; z-index: 1 }
+.ls-sky .sky-map .sky-zone[data-scroll=true] { border: 1px dashed var(--sky-line); background: transparent; justify-content: end; align-items: start; z-index: 0 }
+.ls-sky .sky-map .sky-zone[data-selected=true] { border: 2px solid var(--sky-ink); background: var(--sky-wash); opacity: 1 }
+.ls-sky .sky-map .sky-zone:hover:enabled { border-color: var(--sky-ink); background: var(--sky-wash) }
+.ls-sky .sky-map .sky-zone b { font-weight: 500; background: transparent; color: var(--sw-fg-2); pointer-events: none }
+.ls-sky .sky-map .sky-zone[data-selected=true] b { background: #09756b; color: #fff }
+.ls-sky .sky-map .sky-zone em { color: var(--sw-fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-style: normal }
+.ls-sky .sky-live-selected { display: grid; gap: 5px; color: var(--sky-ink) }
+.ls-sky [hidden] { display: none !important }
+.ls-sky .sky-pair, .ls-sky .sky-direct { display: grid; gap: 8px }
+.ls-sky .sky-pair ol { padding-left: 21px; color: var(--sw-fg-2) }
+.ls-sky .sky-pair input { user-select: all; font: 12px var(--sw-font-mono) }
+.ls-sky .sky-direct { background: var(--sky-wash); border: 1px solid var(--sky-line); padding: 9px; border-radius: 9px }
+.ls-sky .sky-current { max-height: 105px; white-space: pre-wrap; overflow: auto }
+.ls-sky .sky-current small { margin-right: 7px }
+.ls-sky .sky-inline { display: flex; align-items: center; gap: 5px }
+.ls-sky .sky-inline input { accent-color: var(--sky-ink) }
+.ls-sky .sky-map b { display: grid; place-items: center; width: 17px; height: 17px; line-height: 1; font-size: 11px;
+  background: #09756b; color: white; border-radius: 50% }
+.ls-sky .sky-placeholder { display: grid; place-items: center; color: var(--sw-fg-2) }
+.ls-sky summary { cursor: pointer; font-weight: 500 }
+.ls-sky .sky-fields,.ls-sky .sky-change,.ls-sky .sky-review,.ls-sky .sky-receipts,.ls-sky .sky-options { display: grid; gap: 7px }
+.ls-sky .sky-fields { margin-top: 8px; max-height: 240px; overflow: auto }
+.ls-sky .sky-fields button { display: grid; text-align: left; justify-content: start; white-space: pre-wrap }
+.ls-sky .sky-feedback { background: var(--sky-wash); border-color: var(--sky-line); gap: 6px }
+.ls-sky .sky-feedback p { color: var(--sw-fg) }
+.ls-sky .sky-feedback[data-phase=error],.ls-sky .sky-alert { background: var(--sw-danger-soft); border-color: transparent }
+.ls-sky .sky-hint,.ls-sky .sky-alert { display: grid; gap: 7px; padding: 10px; border-radius: 9px }
+.ls-sky .sky-hint { background: var(--sw-warn-soft) }
+.ls-sky .sky-alert,.ls-sky p[role=alert],.ls-sky [data-risk=true] { color: var(--sw-danger) }
+.ls-sky .sky-timing { justify-content: flex-start; gap: 2px 10px; font-variant-numeric: tabular-nums }
+.ls-sky .sky-timing:empty { display: none }
+.ls-sky .sky-receipts { font-size: 12px; color: var(--sky-ink) }
+.ls-sky .sky-change { gap: 4px; padding: 8px; background: var(--sw-bg-card); border-radius: 8px }
+.ls-sky .sky-change del,.ls-sky .sky-change ins { display: block; white-space: pre-wrap; overflow: auto; max-height: 200px; padding: 4px }
+.ls-sky .sky-change del { color: var(--sw-fg-2) }
+.ls-sky .sky-change ins { color: var(--sky-ink); text-decoration: none; background: var(--sky-wash) }
+.ls-sky .sky-options label { display: flex; gap: 7px; align-items: flex-start; cursor: pointer }
+.ls-sky .sky-options input { margin-top: 4px; accent-color: var(--sky-ink) }
+.ls-sky .sky-voice { display: grid; gap: 6px; border-left: 2px solid var(--sky-line); padding-left: 8px }
+.ls-sky .sky-choose { display: grid; gap: 6px; grid-template-columns: minmax(0,1fr) auto }
+.ls-sky .sky-modes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); background: var(--sw-field); padding: 3px; border-radius: 10px }
+.ls-sky .sky-modes button { background: transparent; border-color: transparent; color: var(--sw-fg-2) }
+.ls-sky .sky-modes button[aria-pressed=true] { background: var(--sw-bg-card); color: var(--sky-ink); font-weight: 600; box-shadow: 0 1px 4px #0001 }
+@container (width < 280px) {
+  .ls-sky .sky-grid { grid-template-columns: minmax(0,1fr) }
+  .ls-sky .sky-block { padding: 10px }
+}

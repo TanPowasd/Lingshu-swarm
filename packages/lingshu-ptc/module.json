@@ -1,0 +1,13 @@
+{
+  "format": "lingshu-module/v1",
+  "kind": "native",
+  "id": "ptc",
+  "version": "1.0.0",
+  "author": "灵枢",
+  "title": "灵枢 · PTC",
+  "description": "为新会话提供 TypeScript 工具编排预设，使用 run_code 组合当前可用的工具。",
+  "inject": [
+    "agents",
+    "agentPresets"
+  ]
+}

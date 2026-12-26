@@ -1,5 +1,7 @@
 # `LLMnotBook@0.6.0` Coexistence Proof & Token-Efficiency Benchmark (`dsh-swarm`)
 
+> **Historical baseline** This document covers an earlier Handoff design. Collaboration and project memory now run independently. See the [feature guide](features.md) for current development and configuration, and [project memory](project-memory.md) for direct recall, grants and manual review.
+
 > **Test Suite:** [llmnotbook-compat.test.ts](../packages/dsh-swarm/test/llmnotbook-compat.test.ts) (`12/12 PASS`, Win `7.48s` / WSL2 ext4 `0.89s`, `tsc --noEmit` `0` errors)
 > **Runtime:** Isolated Windows Node `v24.24.0` (`env/win/node/node.exe`), ephemeral `os.tmpdir()` workspaces cleaned in `finally` — zero access to `env/win/sandbox-home` or user `~/.dsh`.
 > **Companion Chinese Mirror:** [benchmark-and-llmnotbook-compat.zh.md](./benchmark-and-llmnotbook-compat.zh.md)

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>灵枢 · 后台操作与焦点实验</title>
+<style>:root{font:15px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:#173731;background:#f3f6f3;--green:#086d60;--deep:#153f3b;--line:#dce6df;--muted:#5a716d}
+*{box-sizing:border-box}body,h1,h2,p{margin:0}
+header{background:white;border-bottom:1px solid var(--line)}
+.wrap{width:min(1110px,calc(100% - 80px));margin:0 auto}
+header .wrap,.top,.under,.summary,.lane,.stat,.buttons,.logo,.label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header .wrap{height:70px}.logo strong{font-size:19px;letter-spacing:-.6px}
+.logo span{color:var(--muted);border-left:1px solid var(--line);padding-left:13px;line-height:1.25;font-size:14px}
+.label,.tag{display:inline-flex;align-items:center;gap:7px;border-radius:20px;color:#13695d;background:#e3f4ec;padding:4px 11px;font-size:12px;font-weight:600}
+.label i{width:7px;height:7px;border-radius:50%;background:var(--green)}
+.intro{margin:32px 0 22px}h1{font-size:clamp(24px,2.6vw,36px);letter-spacing:-.045em;line-height:1.34;margin-bottom:9px}
+.intro p,.metrics p,.helper,.under,.sm,footer{color:var(--muted);font-size:14px}
+.duo{display:grid;grid-template-columns:1fr 1.12fr;gap:19px}
+.panel,.metrics{border-radius:18px;min-width:0;border:1px solid var(--line);padding:24px 26px;background:white;box-shadow:0 6px 22px #21393105}
+.panel{display:flex;flex-direction:column}
+.top{margin-bottom:18px}
+h2{font-size:18px;letter-spacing:-.3px}
+.pad .tag{background:#f0f2f1;color:#49625b}
+.pad:focus-within .tag{color:#0a6e5d;background:#e0f6ea}
+.note{flex:1;min-height:150px;display:flex}
+textarea{width:100%;min-height:168px;border:1px solid #d9e4dc;background:linear-gradient(transparent 31px,#e4eae7 31px) 0 14px/100% 32px,#fcfdfa;border-radius:11px;font-family:inherit;padding:15px 18px;font-size:15px;line-height:32px;resize:none;color:var(--deep);caret-color:var(--green)}
+textarea::placeholder{color:#74857f;font-size:14px}textarea:focus{outline:2px solid #159181;outline-offset:2px}
+.stat{margin:13px 0 6px;font-size:14px}.stat b{color:var(--green);font-size:18px}.stat span:last-child{font-size:12px;color:var(--green)}
+.helper{font-size:12px}
+.work{background:radial-gradient(ellipse at 95% 0%,#1e5953,transparent 65%),var(--deep);color:white;border-color:#164f48}
+.work .tag{color:#d1eadd;background:#ffffff14}.work[data-state="done"] .tag{color:#174638;background:#c1efb2}.work[data-state="paused"] .tag{color:#ffd193}
+.report{flex:1;background:white;color:#203d38;padding:17px 20px;border-radius:12px}
+.summary strong{font:650 26px/1.35 "Segoe UI",sans-serif;letter-spacing:-.02em}
+.summary small{color:#687f78;margin-left:9px}
+.summary>span{color:#445fab;background:#eaf0ff;padding:4px 9px;font-size:12px;border-radius:8px}
+.summary p{font-size:14px;font-weight:600}
+#chart{height:91px;width:100%;display:block;margin:10px 0}
+#rows{border-top:1px solid #edf1ee;overflow:hidden;height:58px;font-size:13px;color:#516964}
+#rows div{display:flex;justify-content:space-between;height:28px;line-height:28px;border-bottom:1px solid #edf1ee}
+#rows span{color:#203e3a;font-variant-numeric:tabular-nums}
+.lane{margin:16px 0 10px;font-size:14px}.lane strong{font-weight:540}#count{font-size:12px;color:#c0d0cc;flex-shrink:0}
+.track{background:#ffffff28;height:4px;border-radius:8px;overflow:hidden}.track div{height:100%;background:#bcf1b1;width:0}
+.under{margin:15px 1px 24px;flex-wrap:wrap;font-size:13px}
+button,kbd{color:var(--deep);border-radius:9px;border:1px solid #cfdcd5;background:white;padding:8px 12px;font:inherit}
+button,summary{cursor:pointer}button[disabled]{opacity:.52;cursor:default}button:not([disabled]):hover{border-color:#479385;color:var(--green)}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+kbd{border-radius:4px;padding:1px 5px;font-size:12px}
+.metrics .top{margin-bottom:9px}
+.sm{font-size:12px}
+.tableWrap{margin:19px 0 16px;border:1px solid var(--line);border-radius:11px;overflow:hidden}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px;line-height:1.4;font-variant-numeric:tabular-nums}
+thead th{color:var(--muted);background:#f4f7f5;font-size:13px;font-weight:540}
+th,td{padding:12px 22px}tr :first-child{text-align:left}tbody tr{border-top:1px solid var(--line)}tbody th{font-weight:550}
+td:nth-child(3){font-weight:650;color:var(--green)}
+details{margin-top:13px;color:#48645e;font-size:14px}summary{color:var(--green);width:fit-content}
+li{margin-bottom:9px}footer{margin:20px 0 26px;font-size:12px}
+@media(max-width:950px){.wrap{width:calc(100% - 40px)}.panel,.metrics{padding:19px}.duo{gap:13px}}
+@media(max-width:750px){header .wrap{height:58px}.duo{grid-template-columns:1fr}.intro{margin:20px 0 14px}.intro p,.metrics p{font-size:13px}.top{margin-bottom:12px}.wrap{width:min(575px,calc(100% - 24px))}.note,textarea{min-height:110px;height:115px}.stat{margin:8px 0 3px}#chart{height:65px;margin:6px 0}.report{padding:13px 16px}.panel,.metrics{padding:15px 16px}.lane{margin-top:10px}.sm{font-size:11px}.metrics .top{flex-wrap:wrap;gap:3px}h2{font-size:16px}.under{margin:12px 0;gap:12px}.tableWrap{margin:14px 0}th,td{padding:9px 4px}thead th,tbody th,tbody td{font-size:12px}tr :first-child{padding-left:9px}tr :last-child{padding-right:9px}ul{padding-left:18px}}@media(max-width:420px){.lane{min-height:42px;margin:5px 0}.stat{min-height:32px}.top{min-height:29px}.stat span:last-child{font-size:11px}.lane strong{font-size:13px}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="logo">
+    <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#123c39"/><path d="M18 5.5C18 12.5 23.5 18 30.5 18 23.5 18 18 23.5 18 30.5 18 23.5 12.5 18 5.5 18 12.5 18 18 12.5 18 5.5Z" fill="#c6ed97"/><circle cx="26" cy="10" r="2" fill="#fafdfa"/></svg>
+    <strong>灵枢</strong><span>桌面协作</span>
+  </div>
+  <span class="label"><i></i> 离线实验</span>
+</div></header>
+<main class="wrap">
+  <div class="intro">
+    <h1>你继续打字，周报在旁边更新</h1>
+    <p>在便笺里输入任意文字，试试能否连续编辑。周报仅运行本页的预设步骤，演示节奏放慢了。</p>
+  </div>
+  <div class="duo">
+    <section class="panel pad">
+      <div class="top"><h2>你的便笺</h2><span class="tag" id="focus">等待输入</span></div>
+      <div class="note"><textarea aria-label="便笺" id="memo" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="从这里开始打字…&#10;试试在任务进行时，把插入点移回第一行。"></textarea></div>
+      <div class="stat" role="status"><span>任务期间失焦 <b id="blurs">—</b></span><span id="focusNote">首个输入启动</span></div>
+      <div class="helper">页面只响应输入事件，不读取、保存或发送便笺内容。</div>
+    </section>
+    <section class="panel work">
+      <div class="top"><h2>周报编辑器</h2><span id="phase" class="tag">本页模拟</span></div>
+      <div class="report">
+        <div class="summary"><div><p id="heading">未命名周报</p><strong>1,284</strong><small>新增订阅</small></div><span id="chartName">折线图</span></div>
+        <svg viewBox="0 0 392 86" id="chart" role="img" aria-label="本周新增订阅示例数据">
+          <path d="M0 8H392M0 32H392M0 56H392M0 80H392" stroke="#dfebe6" stroke-dasharray="4 3" fill="none"/>
+          <g id="line"><polyline points="28 48 84 21 140 37 196 8 252 31 308 18 364 9" fill="none" stroke="#527ace" stroke-width="3" stroke-linejoin="round"/></g>
+          <g id="bars" fill="#6383d7" visibility="hidden">
+            <rect x="10" width="36" y="48" height="32" rx="4"/><rect x="66" width="36" y="21" height="59" rx="4"/>
+            <rect x="122" width="36" y="37" height="43" rx="4"/><rect x="178" width="36" y="8" height="72" rx="4" fill="#3757b5"/>
+            <rect x="234" width="36" y="31" height="49" rx="4"/><rect x="290" width="36" y="18" height="62" rx="4"/>
+            <rect x="346" width="36" y="9" height="71" rx="4"/>
+          </g>
+        </svg>
+        <div id="rows" aria-label="示例明细" tabindex="-1">
+          <div>周一 <span>106</span></div><div>周二 <span>196</span></div><div>周三 <span>143</span></div>
+          <div>周四 <span>238</span></div><div>周五 <span>162</span></div><div>周六 <span>204</span></div><div>周日 <span>235</span></div>
+        </div>
+      </div>
+      <div class="lane" aria-live="polite"><strong id="step">等待你开始打字</strong><span id="count">0 / 4</span></div>
+      <div class="track"><div id="progress"></div></div>
+    </section>
+  </div>
+  <div class="under"><span id="description">任务中按 <kbd>Esc</kbd> 可停止。离开便笺会暂停，再点便笺或按 <kbd>Alt</kbd> + <kbd>Enter</kbd> 继续。</span>
+    <div class="buttons"><button type="button" id="halt" disabled>停止</button><button type="button" id="reset">重来并保留便笺</button></div>
+  </div>
+  <section class="metrics">
+    <div class="top"><h2>Windows 实测</h2><span class="sm">跨进程 · 操作及回读 · 毫秒</span></div>
+    <p>以下为单独执行的 Windows 测试结果，未使用上方演练的动画时间。关闭自动聚焦后，1,800 次计时操作全部通过，测试输入框失焦 0 次。</p>
+    <div class="tableWrap">
+      <table>
+        <thead><tr><th>测试操作</th><th>重新定位<br>p50</th><th>复用控件<br>p50</th><th>复用控件<br>p95</th></tr></thead>
+        <tbody>
+          <tr data-test="invoke"><th>触发按钮</th><td>5.38</td><td>2.93</td><td>6.97</td></tr>
+          <tr data-test="value"><th>字段赋值</th><td>4.29</td><td>1.99</td><td>4.06</td></tr>
+          <tr data-test="scroll"><th>列表滚动</th><td>4.05</td><td>1.68</td><td>3.57</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>另用无头 Edge 在两个独立浏览器环境中交错编辑。200 次操作的回读耗时中位数为 17.58 毫秒，p95 为 24.42 毫秒，便笺焦点、内容和插入点检查全部通过。</p>
+    <details><summary>查看实验条件和限制</summary>
+      <ul>
+        <li>Windows 11，系统构建 26200。测试程序只操作隔离桌面里的 WinForms 示例，窗口被另一个测试窗口覆盖。每次调用后读取控件的实际结果。</li>
+        <li>每个控件和定位策略各跑三轮，每轮 100 次，表中取三次分位数的中位数。每轮另有 5 次预热。p50 是中位数，p95 反映较慢的操作。</li>
+        <li>打开自动聚焦的 9 组对照均在第一次动作后失焦，随即停止。关闭它仍无法约束第三方应用自己的弹窗和激活行为。</li>
+        <li>无头 Edge 159 仅使用本地页面，先预热 3 轮再测 50 轮，每轮 4 个操作。动作期间与空闲对照均有系统指针位置变化，不能据此判定鼠标移动的来源。两组前台窗口和剪贴板序号均未测到变化。</li>
+        <li>没有计入模型推理、网络、语音识别、完整控件树检索或 DSH 权限检查。未在 Mac 上执行同一基准，不能据此声称端到端等速。</li>
+      </ul>
+    </details>
+  </section>
+  <footer>灵枢 · 桌面协作研究　/　2026.12.26　/　未连接真实桌面和模型</footer>
+</main>
+<script>const $ = id => document.getElementById(id)
+const memo=$('memo')
+let timer, state, index, losses, revision=0
+const steps=[
+  ['已填入周报标题', () => {
+    $('heading').textContent='本周新增订阅'
+    return $('heading').textContent==='本周新增订阅'
+  }],
+  ['已切换为柱状图', () => {
+    $('chartName').textContent='柱状图'
+    $('line').setAttribute('visibility','hidden')
+    $('bars').setAttribute('visibility','visible')
+    return $('bars').getAttribute('visibility')==='visible'
+  }],
+  ['已定位到最后一行', () => {
+    const list=$('rows')
+    list.scrollTop=list.scrollHeight-list.clientHeight
+    return Math.abs(list.scrollHeight-list.scrollTop-list.clientHeight)<2
+  }],
+  ['核对完成，周报仍是草稿', () => {
+    const rows=[...$('rows').querySelectorAll('span')]
+    return rows.reduce((a,v)=>a+Number(v.textContent),0)===1284 &&
+      $('chartName').textContent==='柱状图' && $('heading').textContent==='本周新增订阅'
+  }]
+]
+function update(s,message) {
+  state=s
+  document.querySelector('.work').dataset.state=s
+  $('focus').textContent=document.activeElement===memo?'正在编辑':'等待输入'
+  $('phase').textContent=({idle:'本页模拟',working:'后台演示中',done:'已完成',paused:'已暂停',stopped:'已停止'})[s]
+  $('step').textContent=message
+  $('count').textContent=index+' / '+steps.length
+  $('progress').style.width=(100*index/steps.length)+'%'
+  $('halt').disabled=!['working','paused'].includes(state)
+  $('blurs').textContent=s==='idle'?'—':String(losses)
+  $('focusNote').textContent=({idle:'首个输入启动',working:'继续打字即可',paused:'需手动继续',stopped:'重来后可再次演示',done:losses?'曾离开便笺':'焦点保持在便笺'})[s]
+}
+function invalidate(){
+  revision++
+  clearTimeout(timer)
+}
+function reset() {
+  invalidate()
+  index=losses=0
+  $('heading').textContent='未命名周报'
+  $('chartName').textContent='折线图'
+  $('bars').setAttribute('visibility','hidden')
+  $('line').setAttribute('visibility','visible')
+  $('rows').scrollTop=0
+  update('idle','等待你开始打字')
+}
+function pause() {
+  if (state!=='working') return
+  invalidate()
+  update('paused','已暂停，再点便笺继续')
+}
+function halt(){
+  if(!['working','paused'].includes(state)) return
+  invalidate()
+  update('stopped','后续操作已取消，便笺保留')
+}
+function start(){
+  if(document.activeElement!==memo || document.hidden || !document.hasFocus())return
+  const job=++revision
+  update('working','正在核对目标图表')
+  function next(){
+    if(job!==revision || state!=='working')return
+    if(document.hidden || document.activeElement!==memo || !document.hasFocus()) {pause();return}
+    const [message,action]=steps[index]
+    if(!action()){invalidate();update('stopped','核对未通过，已停止');return}
+    index++
+    update(index===steps.length?'done':'working',message)
+    if(state==='working')timer=setTimeout(next,1300)
+  }
+  timer=setTimeout(next,950)
+}
+memo.addEventListener('click',()=>{if(state==='paused')start()})
+memo.addEventListener('input',()=>{if(state==='idle')start()})
+memo.addEventListener('focus',()=>{$('focus').textContent='正在编辑'})
+memo.addEventListener('blur',()=>{
+  if(state==='working'){losses++;pause()}
+  $('focus').textContent='等待输入'
+})
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()})
+window.addEventListener('blur',pause)
+document.addEventListener('keydown',event=>{
+  if(event.isComposing || event.repeat)return
+  if(event.key==='Escape')halt()
+  if(event.altKey && event.key==='Enter' && state==='paused' && document.activeElement===memo){
+    event.preventDefault()
+    start()
+  }
+})
+$('halt').addEventListener('click',halt)
+$('reset').addEventListener('click',reset)
+reset()</script>
+</body>
+</html>

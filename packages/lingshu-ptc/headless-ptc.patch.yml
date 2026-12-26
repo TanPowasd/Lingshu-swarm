@@ -1,0 +1,9 @@
+# Explicit one-shot --patch overlay for the headless profile only.
+# Its ordinary tool plugins stay on the host. Select exactly one root registry.
+- id: tool-registry-native
+  disabled: true
+- id: tool-registry-ptc
+  disabled: false
+  config:
+    maxSubCallsPerMinute: 96
+    maxParallelSubCalls: 4

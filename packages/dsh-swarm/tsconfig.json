@@ -15,7 +15,16 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
+      "dsh-swarm/platform": ["./src/platform/host.ts"],
+      "dsh-swarm/hooks": ["./src/kernel/hook-gateway.ts"],
+      "vitest": ["./node_modules/vitest/dist/index.d.ts"],
+      "postcss": ["./node_modules/postcss/lib/postcss.d.ts"],
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "react-dom": ["./node_modules/@types/react-dom/index.d.ts"],
+      "react-dom/*": ["./node_modules/@types/react-dom/*"],
       "@deepseek-ai/*": ["../../env/win/node_modules/@deepseek-ai/*"],
+      "@deepseek-ai/dsh-tools/pipeline": ["../../env/win/node_modules/@deepseek-ai/dsh-tools/lib/types/pipeline.d.ts"],
       "@deepseek-ai/dsh-agent/types": ["../../env/win/node_modules/@deepseek-ai/dsh-agent/lib/types/types.d.ts"],
       "@deepseek-ai/dsh-session/types": ["../../env/win/node_modules/@deepseek-ai/dsh-session/lib/types/types.d.ts"],
       "@deepseek-ai/dsh-session-projection/types": ["../../env/win/node_modules/@deepseek-ai/dsh-session-projection/lib/types/types.d.ts"],
@@ -38,5 +47,5 @@
       "zod": ["../../env/win/node_modules/zod/index.d.cts"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts", "test/**/*.tsx"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "test/platform.test.ts", "test/module-manager.test.ts"]
 }
